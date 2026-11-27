@@ -784,6 +784,71 @@ def make_blank_structure() -> dict[str, Any]:
     )
 
 
+def make_template_structure() -> dict[str, Any]:
+    """Template .json didático de exemplo para download e edição em arquivo."""
+    return normalize_raw_dict(
+        {
+            "nome": "template_estrutura_3d",
+            "titulo": "Template de Exemplo - Grelha / Pórtico em L",
+            "tipo": "grelha",
+            "eixo_vertical": "Z",
+            "unidades": {"forca": "kN", "comprimento": "m"},
+            "nos": [
+                {"id": "A", "x": 0.0, "y": 0.0, "z": 0.0},
+                {"id": "B", "x": 4.0, "y": 0.0, "z": 0.0},
+                {"id": "C", "x": 4.0, "y": 3.0, "z": 0.0},
+            ],
+            "barras": [
+                {
+                    "id": "AB",
+                    "no_i": "A",
+                    "no_j": "B",
+                    "material": "padrao",
+                    "secao": "padrao",
+                    "eixos_locais": {"y": [0.0, 0.0, 1.0]},
+                },
+                {
+                    "id": "BC",
+                    "no_i": "B",
+                    "no_j": "C",
+                    "material": "padrao",
+                    "secao": "padrao",
+                    "eixos_locais": {"y": [0.0, 0.0, 1.0]},
+                },
+            ],
+            "apoios": [
+                {
+                    "no": "A",
+                    "DX": True,
+                    "DY": True,
+                    "DZ": True,
+                    "RX": True,
+                    "RY": True,
+                    "RZ": True,
+                    "descricao": "Engaste em A",
+                },
+            ],
+            "cargas_nodais": [
+                {"no": "C", "FX": 0.0, "FY": 0.0, "FZ": -10.0, "MX": 0.0, "MY": 0.0, "MZ": 0.0},
+            ],
+            "cargas_concentradas_barra": [],
+            "cargas_distribuidas_barra": [
+                {"barra": "AB", "direcao": "FZ", "w1": -5.0, "w2": -5.0},
+            ],
+        },
+        default_name="template_estrutura_3d",
+    )
+
+
+def get_example_title(path: Path) -> str:
+    """Lê com segurança o campo 'titulo' de um arquivo JSON em questoes/."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return str(raw.get("titulo") or raw.get("nome") or path.stem)
+    except Exception:
+        return path.stem
+
+
 def load_into_session(data: dict[str, Any]) -> None:
     """Atualiza os DataFrames base no session_state e incrementa editor_version."""
     meta, dfs = dict_to_tables(data)
@@ -824,17 +889,24 @@ def main() -> None:
     )
 
     # =========================================================================
-    # BARRA LATERAL (CARREGAMENTO DE EXEMPLOS, UPLOAD, METADADOS E DOWNLOAD)
+    # BARRA LATERAL (PASSO A PASSO, EXEMPLOS, IMPORTAR/EXPORTAR JSON E METADADOS)
     # =========================================================================
     with st.sidebar:
-        st.header("📁 Entrada & Arquivo")
+        st.info(
+            "**Como usar (3 passos):**\n"
+            "1. Escolha um **exemplo**, envie um `.json` ou clique em **🆕 Nova estrutura (zerar)**.\n"
+            "2. Preencha ou edite **Nós, Barras, Apoios e Cargas** nas abas da tela principal.\n"
+            "3. **Valide o Modelo 3D** (geometria, apoios, cargas e tríades locais) antes de conferir os diagramas."
+        )
+
+        st.header("📁 Modelos & Exemplos")
 
         if examples:
             def _fmt_example(p: Path) -> str:
                 if latest_q is not None and p == latest_q:
-                    return f"⭐ {p.name} (Última questão resolvida)"
+                    return f"⭐ {p.name} — Última questão"
                 if p.name == "teste_l.json":
-                    return f"🧪 {p.name} (Exemplo clássico em L)"
+                    return f"🧪 {p.name} — Grelha em L"
                 return f"📄 {p.name}"
 
             selected_ex = st.selectbox(
@@ -843,28 +915,39 @@ def main() -> None:
                 format_func=_fmt_example,
                 key="sidebar_example_select",
             )
-            col_ex1, col_ex2 = st.columns(2)
-            with col_ex1:
-                if st.button("📂 Carregar", **_stretch_kw(st.button)):
-                    loaded = parse_input_json(selected_ex)
-                    st.session_state["active_source_label"] = selected_ex.name
-                    load_into_session(loaded)
-                    st.rerun()
-            with col_ex2:
-                if st.button("🆕 Limpa", help="Inicia uma estrutura mínima limpa para edição", **_stretch_kw(st.button)):
-                    st.session_state["active_source_label"] = "Nova estrutura"
-                    load_into_session(make_blank_structure())
-                    st.rerun()
+            st.caption(f"📌 **{selected_ex.name}** — {get_example_title(selected_ex)}")
+
+            if st.button("📂 Carregar exemplo selecionado", type="primary", **_stretch_kw(st.button)):
+                loaded = parse_input_json(selected_ex)
+                st.session_state["active_source_label"] = selected_ex.name
+                load_into_session(loaded)
+                st.rerun()
+            if st.button(
+                "🆕 Nova estrutura (zerar)",
+                help="Zera o modelo atual e inicia uma nova estrutura limpa para editar do zero",
+                **_stretch_kw(st.button),
+            ):
+                st.session_state["active_source_label"] = "Nova estrutura"
+                load_into_session(make_blank_structure())
+                st.rerun()
         else:
-            if st.button("🆕 Nova Estrutura Limpa", **_stretch_kw(st.button)):
+            if st.button(
+                "🆕 Nova estrutura (zerar)",
+                help="Zera o modelo atual e inicia uma nova estrutura limpa para editar do zero",
+                **_stretch_kw(st.button),
+            ):
                 st.session_state["active_source_label"] = "Nova estrutura"
                 load_into_session(make_blank_structure())
                 st.rerun()
 
+        st.divider()
+        st.subheader("💾 Importar / Exportar (.json)")
+        st.caption("Use arquivos `.json` para salvar sua estrutura no PC, compartilhar com colegas ou reabrir depois.")
+
         uploaded_file = st.file_uploader(
-            "Upload de estrutura (.json)",
+            "Importar estrutura salva (.json)",
             type=["json"],
-            help="Carregue um arquivo .json no formato do solver.py / REGRAS.md.",
+            help="Carregue um arquivo .json salvo anteriormente ou montado a partir do template.",
         )
         if uploaded_file is not None:
             raw_bytes = uploaded_file.getvalue()
@@ -879,6 +962,18 @@ def main() -> None:
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Erro ao ler JSON enviado: {exc}")
+
+        download_placeholder = st.empty()
+        template_json_str = json.dumps(make_template_structure(), indent=2, ensure_ascii=False)
+        st.download_button(
+            "📄 Baixar template .json de exemplo",
+            data=template_json_str,
+            file_name="template_estrutura_3d.json",
+            mime="application/json",
+            key="sidebar_download_template",
+            help="Baixa um arquivo .json simples pronto para editar manualmente ou compartilhar.",
+            **_stretch_kw(st.download_button),
+        )
 
         st.divider()
         st.subheader("⚙️ Configurações Globais")
@@ -925,13 +1020,17 @@ def main() -> None:
         }
 
         st.divider()
-        download_placeholder = st.empty()
         st.caption(f"Modelo base atual: `{st.session_state.get('active_source_label', '-')}`")
 
     # =========================================================================
     # EDITOR INTERATIVO DA ESTRUTURA (NÓS, BARRAS, APOIOS E CARGAS)
     # =========================================================================
     with st.expander("✏️ Editor Interativo da Estrutura (Nós, Barras, Apoios e Cargas)", expanded=True):
+        st.info(
+            "💡 **Edição direta nas tabelas:** clique em qualquer célula para alterar valores, use a linha **`+`** "
+            "no fim da tabela para **adicionar linhas** ou selecione à esquerda e pressione **Delete** (ícone de lixeira) "
+            "para **remover**. O **Modelo 3D**, as **reações de apoio** e os **diagramas de esforços** recalculam automaticamente."
+        )
         tab_nos, tab_barras, tab_apoios, tab_cargas, tab_json = st.tabs(
             ["📍 Nós", "📏 Barras", "📐 Apoios", "⬇️ Cargas", "📄 JSON Gerado"]
         )
@@ -1097,11 +1196,12 @@ def main() -> None:
 
     with download_placeholder.container():
         st.download_button(
-            "⬇️ Baixar Estrutura (.json)",
+            "⬇️ Exportar estrutura atual (.json)",
             data=json_str,
             file_name=f"{safe_fname}.json",
             mime="application/json",
             key="sidebar_download_json",
+            help="Salva em .json a estrutura editada atualmente nas tabelas.",
             **_stretch_kw(st.download_button),
         )
 
