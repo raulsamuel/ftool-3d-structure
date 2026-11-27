@@ -80,6 +80,64 @@ def clean_val(v: float, tol: float = 1e-8) -> float:
     return 0.0 if abs(v) < tol else float(v)
 
 
+def is_truss_2d(data: dict[str, Any]) -> bool:
+    return str(data.get("tipo", "")).strip().lower() == "trelica_2d"
+
+
+def classify_axial_force(n_val: float, tol: float = 1e-6) -> str:
+    if n_val > tol:
+        return "TRAÇÃO (+)"
+    if n_val < -tol:
+        return "COMPRESSÃO (-)"
+    return "NULO (0)"
+
+
+def detect_truss_plane(data: dict[str, Any]) -> str:
+    """Valida e identifica o plano ('XY' ou 'XZ') de uma treliça 2D, bem como restrições de carregamento."""
+    nos = data.get("nos", [])
+    if not nos:
+        return "XY"
+
+    ys = [float(n["y"]) for n in nos]
+    zs = [float(n["z"]) for n in nos]
+    span_y = max(ys) - min(ys)
+    span_z = max(zs) - min(zs)
+
+    plano_raw = data.get("plano")
+    if plano_raw is not None:
+        plane = str(plano_raw).strip().upper()
+        if plane not in ("XY", "XZ"):
+            raise ValueError(f"Plano inválido para trelica_2d: {plano_raw!r}. Use 'XY' ou 'XZ'.")
+    else:
+        eixo_v = str(data.get("eixo_vertical") or "").strip().upper().lstrip("+-")
+        if span_z <= 1e-6 and (span_y > 1e-6 or eixo_v != "Z"):
+            plane = "XY"
+        elif span_y <= 1e-6 and (span_z > 1e-6 or eixo_v == "Z"):
+            plane = "XZ"
+        else:
+            raise ValueError(
+                "Em trelica_2d, todos os nós devem pertencer ao plano XY (Z constante) ou ao plano XZ (Y constante)."
+            )
+
+    if plane == "XY" and span_z > 1e-6:
+        raise ValueError("Em trelica_2d no plano XY, todas as coordenadas Z dos nós devem ser iguais.")
+    if plane == "XZ" and span_y > 1e-6:
+        raise ValueError("Em trelica_2d no plano XZ, todas as coordenadas Y dos nós devem ser iguais.")
+
+    if data.get("cargas_concentradas_barra") or data.get("cargas_distribuidas_barra"):
+        raise ValueError("Em trelica_2d, as cargas devem ser aplicadas exclusivamente nos nós.")
+
+    for no, direction, _val in expand_nodal_loads(data.get("cargas_nodais", [])):
+        if direction.startswith("M"):
+            raise ValueError(f"Em trelica_2d, momentos nodais não são permitidos (nó '{no}', carga '{direction}').")
+        if plane == "XY" and direction == "FZ":
+            raise ValueError(f"Em trelica_2d no plano XY, carga FZ fora do plano não é permitida (nó '{no}').")
+        if plane == "XZ" and direction == "FY":
+            raise ValueError(f"Em trelica_2d no plano XZ, carga FY fora do plano não é permitida (nó '{no}').")
+
+    return plane
+
+
 def unit_vec(v: np.ndarray) -> np.ndarray:
     n = float(np.linalg.norm(v))
     if n < 1e-12:
@@ -378,6 +436,9 @@ def build_and_solve_model(
 
     rotations_used: dict[str, float] = {}
     axis_sources: dict[str, str] = {}
+    truss_2d = is_truss_2d(data)
+    truss_plane = detect_truss_plane(data) if truss_2d else None
+
     for b in data["barras"]:
         bid = str(b["id"])
         ni = str(b["no_i"])
@@ -397,20 +458,40 @@ def build_and_solve_model(
         axis_sources[bid] = ax_src
         model.add_member(bid, ni, nj, mat_name, sec_name, rotation=rot_deg)
 
-        rel = normalize_releases(b.get("rotulas"))
-        if any(rel.values()):
-            model.def_releases(bid, **rel)
+        if truss_2d:
+            # Barras de treliça 2D: bi-rotuladas na flexão (apenas esforço axial N)
+            model.def_releases(bid, Ryi=True, Rzi=True, Ryj=True, Rzj=True)
+        else:
+            rel = normalize_releases(b.get("rotulas"))
+            if any(rel.values()):
+                model.def_releases(bid, **rel)
 
-    for ap in data["apoios"]:
-        model.def_support(
-            str(ap["no"]),
-            support_DX=bool(ap.get("DX", False)),
-            support_DY=bool(ap.get("DY", False)),
-            support_DZ=bool(ap.get("DZ", False)),
-            support_RX=bool(ap.get("RX", False)),
-            support_RY=bool(ap.get("RY", False)),
-            support_RZ=bool(ap.get("RZ", False)),
-        )
+    if truss_2d:
+        out_dof = "DZ" if truss_plane == "XY" else "DY"
+        sup_map = {str(ap["no"]): ap for ap in data["apoios"]}
+        for n in data["nos"]:
+            nid = str(n["id"])
+            ap = sup_map.get(nid, {})
+            model.def_support(
+                nid,
+                support_DX=bool(ap.get("DX", False)),
+                support_DY=True if out_dof == "DY" else bool(ap.get("DY", False)),
+                support_DZ=True if out_dof == "DZ" else bool(ap.get("DZ", False)),
+                support_RX=True,
+                support_RY=True,
+                support_RZ=True,
+            )
+    else:
+        for ap in data["apoios"]:
+            model.def_support(
+                str(ap["no"]),
+                support_DX=bool(ap.get("DX", False)),
+                support_DY=bool(ap.get("DY", False)),
+                support_DZ=bool(ap.get("DZ", False)),
+                support_RX=bool(ap.get("RX", False)),
+                support_RY=bool(ap.get("RY", False)),
+                support_RZ=bool(ap.get("RZ", False)),
+            )
 
     for no, direction, val in expand_nodal_loads(data["cargas_nodais"]):
         model.add_node_load(no, direction, val, case=CASE_NAME)
@@ -553,6 +634,7 @@ def build_member_results(
     member_id: str,
     rot_deg: float,
     axis_source: str = "",
+    is_truss: bool = False,
 ) -> MemberResults:
     """
     Constrói as equações analíticas exatas por subtrecho [xa, xb] a partir de `member.f(COMBO_NAME)`
@@ -685,6 +767,25 @@ def build_member_results(
         poly_eval(last.Mz, L) - mL[2],
     ])
     eq_err = float(np.linalg.norm(res_L))
+
+    if is_truss:
+        return MemberResults(
+            member_id=member_id,
+            node_i=mem.i_node.name,
+            node_j=mem.j_node.name,
+            length=L,
+            x_loc=x_loc,
+            y_loc=y_loc,
+            z_loc=z_loc,
+            rotation_deg=rot_deg,
+            f_local_ends=f_ends,
+            axis_source=axis_source,
+            segments=segments,
+            deflection_samples={},
+            tension_info_Mz="",
+            tension_info_My="",
+            equilibrium_error=eq_err,
+        )
 
     # Amostra deformadas do PyNite para confirmar fisicamente o lado tracionado
     xs = np.linspace(0.0, L, 41)
@@ -923,6 +1024,66 @@ def print_terminal_report(
 
     sep = "=" * 88
     sub = "-" * 88
+
+    if is_truss_2d(data):
+        plane = detect_truss_plane(data)
+        in_dofs = ("DX", "DY") if plane == "XY" else ("DX", "DZ")
+        print(sep)
+        print("RELATÓRIO DE ANÁLISE ESTRUTURAL — TRELIÇA 2D (SEM DEFORMAÇÕES)")
+        print(f"Exercício : {data['titulo']}  [{data['nome']}]")
+        print(f"Tipo      : trelica_2d  |  Plano: {plane}  |  Unidades: {uF}, {uL}")
+        print(sep)
+
+        print("\n1. RESUMO DA GEOMETRIA, APOIOS NO PLANO E CARGAS NODAIS")
+        print(sub)
+        print("Nós:")
+        for n in data["nos"]:
+            print(f"  - Nó {n['id']:<4s}: (X={n['x']:>8.3f}, Y={n['y']:>8.3f}, Z={n['z']:>8.3f}) {uL}")
+
+        print("\nBarras (sentido i -> j, apenas esforço axial N):")
+        for b in data["barras"]:
+            res = results_map[str(b["id"])]
+            print(f"  - Barra {res.member_id:<4s}: {res.node_i} -> {res.node_j} | L = {res.length:.4g} {uL} | x_loc = {vec_str(res.x_loc, 3)}")
+
+        print("\nApoios no plano:")
+        for ap in data["apoios"]:
+            dofs = [k for k in in_dofs if ap.get(k, False)]
+            desc = f" ({ap['descricao']})" if ap.get("descricao") else ""
+            print(f"  - Nó {ap['no']:<4s}: restringe [{', '.join(dofs)}]{desc}")
+
+        print("\nCargas nodais:")
+        has_loads = False
+        for no, direction, val in expand_nodal_loads(data["cargas_nodais"]):
+            has_loads = True
+            print(f"  - Nó {no}: {direction} = {val:+.4g} {uF}")
+        if not has_loads:
+            print("  - (Nenhuma carga nodal informada)")
+
+        print("\n2. REAÇÕES DE APOIO E PROVA DE EQUILÍBRIO GLOBAL")
+        print(sub)
+        for nid, rxn in reactions.items():
+            print(
+                f"  - Apoio {nid:<4s}: "
+                f"Rx={rxn['FX']:+10.4f} {uF}, Ry={rxn['FY']:+10.4f} {uF}, Rz={rxn['FZ']:+10.4f} {uF}"
+            )
+        ok_eq = np.linalg.norm(sum_F) < 1e-5 and np.linalg.norm(sum_M) < 1e-5
+        status = "[OK - EQUILÍBRIO GLOBAL VERIFICADO]" if ok_eq else "[ATENÇÃO - RESÍDUO DE EQUILÍBRIO]"
+        print(
+            f"\n  Prova de Equilíbrio {status}\n"
+            f"    ΣFx = {clean_val(sum_F[0]):+.6e} {uF},  ΣFy = {clean_val(sum_F[1]):+.6e} {uF},  ΣFz = {clean_val(sum_F[2]):+.6e} {uF}\n"
+            f"    ΣMx = {clean_val(sum_M[0]):+.6e} {uM}, ΣMy = {clean_val(sum_M[1]):+.6e} {uM}, ΣMz = {clean_val(sum_M[2]):+.6e} {uM}"
+        )
+
+        print("\n3. ESFORÇO NORMAL N NAS BARRAS (TRAÇÃO + / COMPRESSÃO -)")
+        print(sub)
+        for b in data["barras"]:
+            res = results_map[str(b["id"])]
+            n_val = clean_val(eval_member_effort(res, "N", 0.0))
+            state = classify_axial_force(n_val)
+            print(f"  - Barra {res.member_id:<4s} ({res.node_i} -> {res.node_j}, L={res.length:.4g} {uL}): N = {n_val:+10.4f} {uF}  [{state}]")
+        print("\n" + sep)
+        return
+
     eixo_vert_txt = f"+{data['eixo_vertical']}" if data.get("eixo_vertical") else "Não fixado (eixos locais por barra)"
     print(sep)
     print(f"RELATÓRIO DE ANÁLISE ESTRUTURAL (PADRÃO EESC-USP / PROF. CODA)")
@@ -1486,6 +1647,321 @@ def build_diagram_figure(
     return fig
 
 
+def _truss_2d_xy(p: np.ndarray, plane: str) -> tuple[float, float]:
+    """Projeta ponto 3D para coordenadas (u, v) no plano 2D ('XY' ou 'XZ')."""
+    return (float(p[0]), float(p[1])) if plane == "XY" else (float(p[0]), float(p[2]))
+
+
+def _truss_2d_ranges(pts_2d: np.ndarray, pad_frac: float = 0.25) -> tuple[list[float], list[float]]:
+    mins = pts_2d.min(axis=0)
+    maxs = pts_2d.max(axis=0)
+    centers = 0.5 * (mins + maxs)
+    span = max(float(np.max(maxs - mins)), 1.0)
+    half = 0.5 * span * (1.0 + pad_frac)
+    return [float(centers[0] - half), float(centers[0] + half)], [float(centers[1] - half), float(centers[1] + half)]
+
+
+def build_truss_model_figure(
+    data: dict[str, Any],
+    node_coords: dict[str, np.ndarray],
+    results_map: dict[str, MemberResults],
+) -> go.Figure:
+    """Gera o diagrama geométrico 2D da treliça (nós, barras i -> j, apoios e cargas nodais, sem deformações)."""
+    plane = detect_truss_plane(data)
+    v_name = "Y" if plane == "XY" else "Z"
+    in_dofs = ("DX", "DY") if plane == "XY" else ("DX", "DZ")
+    uF = data["unidades"].get("forca", "kN")
+    uL = data["unidades"].get("comprimento", "m")
+
+    fig = go.Figure()
+    pts_2d = np.array([_truss_2d_xy(p, plane) for p in node_coords.values()], dtype=float)
+    span = max(float(np.max(pts_2d.max(axis=0) - pts_2d.min(axis=0))), 1.0)
+    load_len = 0.18 * span
+    all_pts = [pts_2d]
+
+    for idx, b in enumerate(data["barras"]):
+        res = results_map[str(b["id"])]
+        u_i, v_i = _truss_2d_xy(node_coords[res.node_i], plane)
+        u_j, v_j = _truss_2d_xy(node_coords[res.node_j], plane)
+        du, dv = u_j - u_i, v_j - v_i
+        u_m, v_m = 0.5 * (u_i + u_j), 0.5 * (v_i + v_j)
+
+        fig.add_trace(
+            go.Scatter(
+                x=[u_i, u_j],
+                y=[v_i, v_j],
+                mode="lines",
+                line=dict(color="#1f2937", width=4),
+                name="Barras (i → j)" if idx == 0 else f"Barra {res.member_id}",
+                showlegend=(idx == 0),
+                hovertext=f"Barra {res.member_id}: {res.node_i} → {res.node_j} (L = {res.length:.4g} {uL})",
+                hoverinfo="text",
+            )
+        )
+        # Seta discreta indicando sentido i -> j
+        fig.add_annotation(
+            x=u_i + 0.62 * du,
+            y=v_i + 0.62 * dv,
+            ax=u_i + 0.52 * du,
+            ay=v_i + 0.52 * dv,
+            xref="x",
+            yref="y",
+            axref="x",
+            ayref="y",
+            showarrow=True,
+            arrowhead=2,
+            arrowsize=1.1,
+            arrowwidth=2,
+            arrowcolor="#111827",
+        )
+        fig.add_annotation(
+            x=u_m,
+            y=v_m,
+            text=f"<b>{res.member_id}</b>",
+            showarrow=False,
+            font=dict(color="#111827", size=12),
+            bgcolor="rgba(255,255,255,0.75)",
+        )
+
+    # Nós livres e apoios
+    sup_map = {str(ap["no"]): ap for ap in data["apoios"]}
+    free_u, free_v, free_txt = [], [], []
+    sup_u, sup_v, sup_txt = [], [], []
+    for n in data["nos"]:
+        nid = str(n["id"])
+        u, v = _truss_2d_xy(node_coords[nid], plane)
+        if nid in sup_map:
+            ap = sup_map[nid]
+            dofs = [d for d in in_dofs if ap.get(d, False)]
+            sup_u.append(u)
+            sup_v.append(v)
+            sup_txt.append(f"<b>{nid}</b> ({', '.join(dofs)})")
+        else:
+            free_u.append(u)
+            free_v.append(v)
+            free_txt.append(f"<b>{nid}</b>")
+
+    if free_u:
+        fig.add_trace(
+            go.Scatter(
+                x=free_u,
+                y=free_v,
+                mode="markers+text",
+                marker=dict(size=10, color="#ffffff", line=dict(color="#111827", width=2.5)),
+                text=free_txt,
+                textposition="top center",
+                name="Nós articulados",
+            )
+        )
+    if sup_u:
+        fig.add_trace(
+            go.Scatter(
+                x=sup_u,
+                y=sup_v,
+                mode="markers+text",
+                marker=dict(size=13, symbol="triangle-up", color="#7c3aed", line=dict(color="#3b0764", width=1.5)),
+                text=sup_txt,
+                textposition="bottom center",
+                name="Apoios no plano",
+            )
+        )
+
+    # Cargas nodais no plano
+    loads_by_node: dict[str, np.ndarray] = {}
+    for no, direction, val in expand_nodal_loads(data.get("cargas_nodais", [])):
+        vec = loads_by_node.setdefault(no, np.zeros(2, dtype=float))
+        if direction == "FX":
+            vec[0] += val
+        elif (plane == "XY" and direction == "FY") or (plane == "XZ" and direction == "FZ"):
+            vec[1] += val
+
+    first_load = True
+    for no, vec in loads_by_node.items():
+        mag = float(np.linalg.norm(vec))
+        if mag < EPS:
+            continue
+        u, v = _truss_2d_xy(node_coords[no], plane)
+        du, dv = (vec[0] / mag) * load_len, (vec[1] / mag) * load_len
+        u_start, v_start = u - du, v - dv
+        all_pts.append(np.array([[u_start, v_start], [u, v]], dtype=float))
+        parts = []
+        if abs(vec[0]) > EPS:
+            parts.append(f"FX={vec[0]:+.3g}")
+        if abs(vec[1]) > EPS:
+            parts.append(f"F{v_name}={vec[1]:+.3g}")
+        lbl = f"{', '.join(parts)} {uF}"
+        fig.add_trace(
+            go.Scatter(
+                x=[u_start, u],
+                y=[v_start, v],
+                mode="lines",
+                line=dict(color="#ea580c", width=2.5),
+                name="Cargas nodais" if first_load else lbl,
+                showlegend=first_load,
+                hovertext=f"Nó {no}: {lbl}",
+                hoverinfo="text",
+            )
+        )
+        first_load = False
+        fig.add_annotation(
+            x=u,
+            y=v,
+            ax=u_start,
+            ay=v_start,
+            xref="x",
+            yref="y",
+            axref="x",
+            ayref="y",
+            showarrow=True,
+            arrowhead=2,
+            arrowsize=1.3,
+            arrowwidth=2.5,
+            arrowcolor="#ea580c",
+        )
+        fig.add_annotation(
+            x=u_start,
+            y=v_start,
+            text=f"<b>{lbl}</b>",
+            showarrow=False,
+            yshift=10 if dv <= 0 else -10,
+            font=dict(color="#c2410c", size=11),
+            bgcolor="rgba(255,255,255,0.8)",
+        )
+
+    rx, ry = _truss_2d_ranges(np.vstack(all_pts))
+    fig.update_layout(
+        title=f"Modelo da Treliça 2D (Plano {plane}) — {data['titulo']}<br><sup>Sentido i → j, apoios no plano e cargas nodais (sem deformações)</sup>",
+        xaxis=dict(title=f"X ({uL})", range=rx, zeroline=True, zerolinecolor="#cbd5e1", gridcolor="#e2e8f0"),
+        yaxis=dict(title=f"{v_name} ({uL})", range=ry, scaleanchor="x", scaleratio=1, zeroline=True, zerolinecolor="#cbd5e1", gridcolor="#e2e8f0"),
+        plot_bgcolor="#ffffff",
+        height=520,
+        margin=dict(l=20, r=20, t=70, b=20),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+    )
+    return fig
+
+
+def build_truss_normal_figure(
+    data: dict[str, Any],
+    node_coords: dict[str, np.ndarray],
+    results_map: dict[str, MemberResults],
+) -> go.Figure:
+    """Gera o diagrama 2D de esforço normal N (Tração + em azul, Compressão - em vermelho), sem deformações."""
+    plane = detect_truss_plane(data)
+    v_name = "Y" if plane == "XY" else "Z"
+    uF = data["unidades"].get("forca", "kN")
+    uL = data["unidades"].get("comprimento", "m")
+
+    fig = go.Figure()
+    pts_2d = np.array([_truss_2d_xy(p, plane) for p in node_coords.values()], dtype=float)
+    span = max(float(np.max(pts_2d.max(axis=0) - pts_2d.min(axis=0))), 1.0)
+
+    n_vals = {
+        str(b["id"]): clean_val(eval_member_effort(results_map[str(b["id"])], "N", 0.0))
+        for b in data["barras"]
+    }
+    max_abs = max((abs(v) for v in n_vals.values()), default=0.0)
+    scale = (0.11 * span / max_abs) if max_abs > 1e-9 else 0.0
+    all_pts = [pts_2d]
+
+    shown_legend = {"T": False, "C": False, "0": False}
+    for b in data["barras"]:
+        bid = str(b["id"])
+        res = results_map[bid]
+        n_val = n_vals[bid]
+        u_i, v_i = _truss_2d_xy(node_coords[res.node_i], plane)
+        u_j, v_j = _truss_2d_xy(node_coords[res.node_j], plane)
+        du, dv = u_j - u_i, v_j - v_i
+        L_2d = math.hypot(du, dv)
+        perp_u, perp_v = (-dv / L_2d, du / L_2d) if L_2d > 1e-12 else (0.0, 1.0)
+
+        if n_val > 1e-6:
+            kind, color, fill_col, dash, tag = "T", "#0284c7", "rgba(2, 132, 199, 0.16)", "solid", "Tração (+)"
+            lbl = f"<b>+{n_val:.4g} {uF} (T)</b>"
+        elif n_val < -1e-6:
+            kind, color, fill_col, dash, tag = "C", "#dc2626", "rgba(220, 38, 38, 0.16)", "solid", "Compressão (-)"
+            lbl = f"<b>{n_val:.4g} {uF} (C)</b>"
+        else:
+            kind, color, fill_col, dash, tag = "0", "#9ca3af", None, "dash", "Nulo (0)"
+            lbl = f"<b>0 {uF}</b>"
+
+        # Faixa constante retangular perpendicular ao eixo indeformado da barra
+        if abs(n_val) > 1e-6 and scale > 0.0:
+            off = n_val * scale
+            poly_u = [u_i, u_j, u_j + off * perp_u, u_i + off * perp_u, u_i]
+            poly_v = [v_i, v_j, v_j + off * perp_v, v_i + off * perp_v, v_i]
+            all_pts.append(np.column_stack([poly_u[:4], poly_v[:4]]))
+            fig.add_trace(
+                go.Scatter(
+                    x=poly_u,
+                    y=poly_v,
+                    mode="lines",
+                    line=dict(color=color, width=1.5),
+                    fill="toself",
+                    fillcolor=fill_col,
+                    showlegend=False,
+                    hoverinfo="skip",
+                )
+            )
+
+        hover = f"Barra {bid} ({res.node_i} → {res.node_j}) | L={res.length:.4g} {uL} | N = {n_val:+.4g} {uF} | {classify_axial_force(n_val)}"
+        fig.add_trace(
+            go.Scatter(
+                x=[u_i, u_j],
+                y=[v_i, v_j],
+                mode="lines",
+                line=dict(color=color, width=5, dash=dash),
+                name=tag if not shown_legend[kind] else bid,
+                showlegend=not shown_legend[kind],
+                hovertext=hover,
+                hoverinfo="text",
+            )
+        )
+        shown_legend[kind] = True
+
+        u_m, v_m = 0.5 * (u_i + u_j), 0.5 * (v_i + v_j)
+        fig.add_annotation(
+            x=u_m,
+            y=v_m,
+            text=lbl,
+            showarrow=False,
+            font=dict(color=color, size=12),
+            bgcolor="rgba(255,255,255,0.88)",
+            bordercolor=color,
+            borderwidth=1,
+            borderpad=2,
+        )
+
+    # Nós articulados sobrepostos
+    node_u = [pt[0] for pt in pts_2d]
+    node_v = [pt[1] for pt in pts_2d]
+    node_ids = [str(nid) for nid in node_coords.keys()]
+    fig.add_trace(
+        go.Scatter(
+            x=node_u,
+            y=node_v,
+            mode="markers+text",
+            marker=dict(size=9, color="#ffffff", line=dict(color="#111827", width=2)),
+            text=[f"<b>{nid}</b>" for nid in node_ids],
+            textposition="top center",
+            showlegend=False,
+            hoverinfo="skip",
+        )
+    )
+
+    rx, ry = _truss_2d_ranges(np.vstack(all_pts))
+    fig.update_layout(
+        title=f"Esforço Normal N ({uF}) — Tração (+) vs. Compressão (-)<br><sup>Azul: TRAÇÃO (+) | Vermelho: COMPRESSÃO (-) | Tracejado: Nulo (0)</sup>",
+        xaxis=dict(title=f"X ({uL})", range=rx, zeroline=True, zerolinecolor="#cbd5e1", gridcolor="#e2e8f0"),
+        yaxis=dict(title=f"{v_name} ({uL})", range=ry, scaleanchor="x", scaleratio=1, zeroline=True, zerolinecolor="#cbd5e1", gridcolor="#e2e8f0"),
+        plot_bgcolor="#ffffff",
+        height=540,
+        margin=dict(l=20, r=20, t=70, b=20),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+    )
+    return fig
+
+
 def is_pure_out_of_plane_grid(data: dict[str, Any], results_map: dict[str, MemberResults]) -> bool:
     """Verifica se é grelha com carregamento exclusivamente perpendicular ao plano (N ≈ 0, Vz ≈ 0, My ≈ 0)."""
     if str(data.get("tipo", "")).lower() != "grelha":
@@ -1513,6 +1989,77 @@ def generate_html_report(
     uF = data["unidades"].get("forca", "kN")
     uL = data["unidades"].get("comprimento", "m")
     uM = f"{uF}·{uL}"
+
+    if is_truss_2d(data):
+        plane = detect_truss_plane(data)
+        fig_model = build_truss_model_figure(data, node_coords, results_map)
+        fig_normal = build_truss_normal_figure(data, node_coords, results_map)
+        div_model = fig_model.to_html(full_html=False, include_plotlyjs=True)
+        div_normal = fig_normal.to_html(full_html=False, include_plotlyjs=False)
+
+        rxn_rows = "".join(
+            f"<tr><td><b>{html.escape(nid)}</b></td>"
+            f"<td>{r['FX']:+.4f}</td><td>{r['FY']:+.4f}</td><td>{r['FZ']:+.4f}</td></tr>"
+            for nid, r in reactions.items()
+        )
+        bar_rows = []
+        for b in data["barras"]:
+            res = results_map[str(b["id"])]
+            n_val = clean_val(eval_member_effort(res, "N", 0.0))
+            state = classify_axial_force(n_val)
+            bar_rows.append(
+                f"<tr><td><b>{html.escape(res.member_id)}</b></td>"
+                f"<td>{html.escape(res.node_i)} → {html.escape(res.node_j)}</td>"
+                f"<td>{res.length:.4g}</td>"
+                f"<td><b>{n_val:+.4f}</b></td>"
+                f"<td>{html.escape(state)}</td></tr>"
+            )
+        page_html = f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<title>Gabarito Treliça 2D — {html.escape(data['titulo'])}</title>
+<style>
+  body {{ font-family: 'Segoe UI', Arial, sans-serif; margin: 24px auto; max-width: 1200px; padding: 0 18px; color: #1f2937; background: #f8fafc; }}
+  h1, h2 {{ color: #0f172a; }}
+  .card {{ background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px 20px; margin-bottom: 22px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }}
+  .badge {{ display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #dcfce7; color: #166534; }}
+  table {{ width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }}
+  th, td {{ border: 1px solid #cbd5e1; padding: 8px 10px; text-align: left; }}
+  th {{ background: #f1f5f9; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>{html.escape(data['titulo'])}</h1>
+    <p><b>Tipo:</b> trelica_2d &nbsp;|&nbsp; <b>Plano:</b> {html.escape(plane)} &nbsp;|&nbsp; <b>Unidades:</b> {html.escape(uF)}, {html.escape(uL)}</p>
+    <span class="badge">Equilíbrio global: ΣF = ({clean_val(sum_F[0]):.2e}, {clean_val(sum_F[1]):.2e}, {clean_val(sum_F[2]):.2e}) | ΣM = ({clean_val(sum_M[0]):.2e}, {clean_val(sum_M[1]):.2e}, {clean_val(sum_M[2]):.2e})</span>
+  </div>
+  <div class="card">
+    <h2>1. Geometria, Apoios e Cargas Nodais</h2>
+    {div_model}
+  </div>
+  <div class="card">
+    <h2>2. Reações de Apoio</h2>
+    <table>
+      <thead><tr><th>Nó</th><th>Rx ({uF})</th><th>Ry ({uF})</th><th>Rz ({uF})</th></tr></thead>
+      <tbody>{rxn_rows}</tbody>
+    </table>
+  </div>
+  <div class="card">
+    <h2>3. Esforço Normal N por Barra (Tração + / Compressão -)</h2>
+    {div_normal}
+    <table>
+      <thead><tr><th>Barra</th><th>Sentido (i → j)</th><th>L ({uL})</th><th>N ({uF})</th><th>Estado</th></tr></thead>
+      <tbody>{''.join(bar_rows)}</tbody>
+    </table>
+  </div>
+</body>
+</html>
+"""
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(page_html, encoding="utf-8")
+        return
 
     fig_model = build_structure_3d_figure(model, data, node_coords, results_map)
     pure_grid = is_pure_out_of_plane_grid(data, results_map)
@@ -1665,10 +2212,11 @@ def main() -> int:
     data = parse_input_json(json_path)
     model, node_coords, rotations_used, axis_sources = build_and_solve_model(data)
 
+    truss_2d = is_truss_2d(data)
     results_map: dict[str, MemberResults] = {}
     for b in data["barras"]:
         bid = str(b["id"])
-        results_map[bid] = build_member_results(model, bid, rotations_used[bid], axis_sources[bid])
+        results_map[bid] = build_member_results(model, bid, rotations_used[bid], axis_sources[bid], is_truss=truss_2d)
 
     reactions, sum_F, sum_M = compute_reactions_and_equilibrium(model, data, node_coords)
     transfers = compute_corner_transfers(model, results_map, data)

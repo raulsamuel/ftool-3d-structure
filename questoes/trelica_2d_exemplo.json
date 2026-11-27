@@ -1,0 +1,83 @@
+{
+  "nome": "trelica_2d_exemplo",
+  "titulo": "Treliça Plana 2D - Biapoiada 8m x 3m (Tração e Compressão)",
+  "tipo": "trelica_2d",
+  "eixo_vertical": "Y",
+  "unidades": {
+    "forca": "kN",
+    "comprimento": "m"
+  },
+  "materiais": {
+    "padrao": {
+      "E": 200000000.0,
+      "G": 80000000.0,
+      "nu": 0.25,
+      "rho": 0.0
+    }
+  },
+  "secoes": {
+    "padrao": {
+      "A": 0.01,
+      "Iy": 1.0,
+      "Iz": 1.0,
+      "J": 1.0
+    }
+  },
+  "nos": [
+    {"id": "A", "x": 0.0, "y": 0.0, "z": 0.0},
+    {"id": "B", "x": 4.0, "y": 0.0, "z": 0.0},
+    {"id": "C", "x": 8.0, "y": 0.0, "z": 0.0},
+    {"id": "D", "x": 4.0, "y": 3.0, "z": 0.0}
+  ],
+  "barras": [
+    {"id": "AB", "no_i": "A", "no_j": "B", "material": "padrao", "secao": "padrao"},
+    {"id": "BC", "no_i": "B", "no_j": "C", "material": "padrao", "secao": "padrao"},
+    {"id": "AD", "no_i": "A", "no_j": "D", "material": "padrao", "secao": "padrao"},
+    {"id": "DC", "no_i": "D", "no_j": "C", "material": "padrao", "secao": "padrao"},
+    {"id": "BD", "no_i": "B", "no_j": "D", "material": "padrao", "secao": "padrao"}
+  ],
+  "apoios": [
+    {
+      "no": "A",
+      "DX": true,
+      "DY": true,
+      "DZ": false,
+      "RX": false,
+      "RY": false,
+      "RZ": false,
+      "descricao": "Apoio fixo (2º gênero)"
+    },
+    {
+      "no": "C",
+      "DX": false,
+      "DY": true,
+      "DZ": false,
+      "RX": false,
+      "RY": false,
+      "RZ": false,
+      "descricao": "Apoio móvel (1º gênero)"
+    }
+  ],
+  "cargas_nodais": [
+    {
+      "no": "B",
+      "FX": 0.0,
+      "FY": -24.0,
+      "FZ": 0.0,
+      "MX": 0.0,
+      "MY": 0.0,
+      "MZ": 0.0
+    },
+    {
+      "no": "D",
+      "FX": 12.0,
+      "FY": 0.0,
+      "FZ": 0.0,
+      "MX": 0.0,
+      "MY": 0.0,
+      "MZ": 0.0
+    }
+  ],
+  "cargas_concentradas_barra": [],
+  "cargas_distribuidas_barra": []
+}

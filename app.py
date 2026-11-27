@@ -27,12 +27,18 @@ from solver import (
     build_diagram_figure,
     build_member_results,
     build_structure_3d_figure,
+    build_truss_model_figure,
+    build_truss_normal_figure,
+    classify_axial_force,
     clean_val,
     compute_corner_transfers,
     compute_desired_local_axes,
     compute_reactions_and_equilibrium,
+    detect_truss_plane,
+    eval_member_effort,
     expand_nodal_loads,
     is_pure_out_of_plane_grid,
+    is_truss_2d,
     normalize_releases,
     parse_direction_vector,
     parse_input_json,
@@ -267,7 +273,7 @@ def dict_to_tables(data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, pd.D
         "forca_unit": str(data.get("unidades", {}).get("forca", "kN")),
         "comp_unit": str(data.get("unidades", {}).get("comprimento", "m")),
     }
-    if meta["tipo"] not in ("portico_espacial", "grelha"):
+    if meta["tipo"] not in ("portico_espacial", "grelha", "trelica_2d"):
         meta["tipo"] = "portico_espacial"
 
     nos_rows = [
@@ -410,6 +416,10 @@ def tables_to_dict(
     sec_lookup: dict[tuple[float, float, float, float], str] = {}
 
     barras: list[dict[str, Any]] = []
+    is_truss = str(meta.get("tipo", "")).strip().lower() == "trelica_2d"
+    eixo_v_clean = str(meta.get("eixo_vertical") or "").strip().upper().lstrip("+-")
+    truss_plane = "XZ" if eixo_v_clean == "Z" else "XY"
+
     for row in df_barras.to_dict(orient="records"):
         bid = _clean_str(row.get("id"))
         ni = _clean_str(row.get("no_i"))
@@ -472,17 +482,18 @@ def tables_to_dict(
             "material": mat_name,
             "secao": sec_name,
         }
-        if y_vec is not None or z_vec is not None:
-            eixos_dict: dict[str, list[float]] = {}
-            if y_vec is not None:
-                eixos_dict["y"] = y_vec
-            if z_vec is not None:
-                eixos_dict["z"] = z_vec
-            barra_dict["eixos_locais"] = eixos_dict
-        if rot_x is not None:
-            barra_dict["rotacao_x_graus"] = float(rot_x)
-        if rotulas:
-            barra_dict["rotulas"] = rotulas
+        if not is_truss:
+            if y_vec is not None or z_vec is not None:
+                eixos_dict: dict[str, list[float]] = {}
+                if y_vec is not None:
+                    eixos_dict["y"] = y_vec
+                if z_vec is not None:
+                    eixos_dict["z"] = z_vec
+                barra_dict["eixos_locais"] = eixos_dict
+            if rot_x is not None:
+                barra_dict["rotacao_x_graus"] = float(rot_x)
+            if rotulas:
+                barra_dict["rotulas"] = rotulas
 
         barras.append(barra_dict)
 
@@ -514,6 +525,13 @@ def tables_to_dict(
         has_nonzero = False
         for dof in NODAL_LOAD_DOFS:
             val = float(_safe_float(row.get(dof), 0.0) or 0.0)
+            if is_truss:
+                if dof.startswith("M"):
+                    val = 0.0
+                elif truss_plane == "XY" and dof == "FZ":
+                    val = 0.0
+                elif truss_plane == "XZ" and dof == "FY":
+                    val = 0.0
             entry[dof] = val
             if abs(val) > EPS:
                 has_nonzero = True
@@ -589,8 +607,8 @@ def tables_to_dict(
         "barras": barras,
         "apoios": apoios,
         "cargas_nodais": cargas_nodais,
-        "cargas_concentradas_barra": cargas_concentradas_barra,
-        "cargas_distribuidas_barra": cargas_distribuidas_barra,
+        "cargas_concentradas_barra": [] if is_truss else cargas_concentradas_barra,
+        "cargas_distribuidas_barra": [] if is_truss else cargas_distribuidas_barra,
     }
 
 
@@ -654,6 +672,18 @@ def validate_structure_data(data: dict[str, Any]) -> list[str]:
 
     if not active_support:
         errors.append("Defina pelo menos 1 apoio com alguma restrição (DX..RZ) marcada.")
+
+    if is_truss_2d(data):
+        try:
+            plane = detect_truss_plane(data)
+            in_dofs = ("DX", "DY") if plane == "XY" else ("DX", "DZ")
+            in_restraints = sum(1 for ap in apoios for d in in_dofs if bool(ap.get(d, False)))
+            if in_restraints < 3:
+                errors.append(
+                    f"Treliça 2D no plano {plane} requer pelo menos 3 restrições de apoio no plano ({', '.join(in_dofs)}) para equilíbrio isostático/estável."
+                )
+        except ValueError as exc:
+            errors.append(str(exc))
 
     for c in data.get("cargas_nodais", []):
         if str(c["no"]) not in node_map:
@@ -784,6 +814,39 @@ def make_blank_structure() -> dict[str, Any]:
     )
 
 
+def make_blank_truss_2d() -> dict[str, Any]:
+    """Treliça 2D mínima estável para iniciar do zero."""
+    return normalize_raw_dict(
+        {
+            "nome": "nova_trelica_2d",
+            "titulo": "Nova Treliça 2D",
+            "tipo": "trelica_2d",
+            "eixo_vertical": "Y",
+            "unidades": {"forca": "kN", "comprimento": "m"},
+            "nos": [
+                {"id": "A", "x": 0.0, "y": 0.0, "z": 0.0},
+                {"id": "B", "x": 4.0, "y": 0.0, "z": 0.0},
+                {"id": "C", "x": 2.0, "y": 3.0, "z": 0.0},
+            ],
+            "barras": [
+                {"id": "AB", "no_i": "A", "no_j": "B", "material": "padrao", "secao": "padrao"},
+                {"id": "BC", "no_i": "B", "no_j": "C", "material": "padrao", "secao": "padrao"},
+                {"id": "AC", "no_i": "A", "no_j": "C", "material": "padrao", "secao": "padrao"},
+            ],
+            "apoios": [
+                {"no": "A", "DX": True, "DY": True, "DZ": False, "RX": False, "RY": False, "RZ": False, "descricao": "Apoio fixo (2º gênero)"},
+                {"no": "B", "DX": False, "DY": True, "DZ": False, "RX": False, "RY": False, "RZ": False, "descricao": "Apoio móvel (1º gênero)"},
+            ],
+            "cargas_nodais": [
+                {"no": "C", "FX": 0.0, "FY": -10.0, "FZ": 0.0, "MX": 0.0, "MY": 0.0, "MZ": 0.0},
+            ],
+            "cargas_concentradas_barra": [],
+            "cargas_distribuidas_barra": [],
+        },
+        default_name="nova_trelica_2d",
+    )
+
+
 def make_template_structure() -> dict[str, Any]:
     """Template .json didático de exemplo para download e edição em arquivo."""
     return normalize_raw_dict(
@@ -907,6 +970,8 @@ def main() -> None:
                     return f"⭐ {p.name} — Última questão"
                 if p.name == "teste_l.json":
                     return f"🧪 {p.name} — Grelha em L"
+                if p.name == "trelica_2d_exemplo.json":
+                    return f"🔺 {p.name} — Treliça 2D"
                 return f"📄 {p.name}"
 
             selected_ex = st.selectbox(
@@ -928,7 +993,8 @@ def main() -> None:
                 **_stretch_kw(st.button),
             ):
                 st.session_state["active_source_label"] = "Nova estrutura"
-                load_into_session(make_blank_structure())
+                blank = make_blank_truss_2d() if base_meta.get("tipo") == "trelica_2d" else make_blank_structure()
+                load_into_session(blank)
                 st.rerun()
         else:
             if st.button(
@@ -937,7 +1003,8 @@ def main() -> None:
                 **_stretch_kw(st.button),
             ):
                 st.session_state["active_source_label"] = "Nova estrutura"
-                load_into_session(make_blank_structure())
+                blank = make_blank_truss_2d() if base_meta.get("tipo") == "trelica_2d" else make_blank_structure()
+                load_into_session(blank)
                 st.rerun()
 
         st.divider()
@@ -981,13 +1048,18 @@ def main() -> None:
         titulo_in = st.text_input("Título do modelo", value=base_meta["titulo"], key=f"meta_titulo_{ver}")
         nome_in = st.text_input("Nome base do arquivo", value=base_meta["nome"], key=f"meta_nome_{ver}")
 
-        tipo_opts = ["portico_espacial", "grelha"]
+        tipo_opts = ["portico_espacial", "grelha", "trelica_2d"]
+        tipo_labels = {
+            "portico_espacial": "Pórtico Espacial 3D",
+            "grelha": "Grelha",
+            "trelica_2d": "Treliça 2D",
+        }
         tipo_idx = tipo_opts.index(base_meta["tipo"]) if base_meta["tipo"] in tipo_opts else 0
         tipo_in = st.selectbox(
             "Tipo estrutural",
             options=tipo_opts,
             index=tipo_idx,
-            format_func=lambda t: "Pórtico Espacial 3D" if t == "portico_espacial" else "Grelha",
+            format_func=lambda t: tipo_labels.get(t, t),
             key=f"meta_tipo_{ver}",
         )
 
@@ -1000,9 +1072,18 @@ def main() -> None:
             options=eixo_opts,
             index=eixo_opts.index(curr_eixo),
             format_func=lambda v: "Nenhum (eixos locais por barra / padrão)" if v is None else f"+{v}" if not str(v).startswith(("-", "+")) else str(v),
-            help="Usado apenas quando a barra não define 'eixos_locais' nem 'rotacao_x_graus'.",
+            help="Em Treliça 2D, 'Y' seleciona o plano XY (Z=0) e 'Z' seleciona o plano XZ (Y=0).",
             key=f"meta_eixo_{ver}",
         )
+
+        is_truss_mode = tipo_in == "trelica_2d"
+        active_plane = "XZ" if str(eixo_in or "").strip().upper().lstrip("+-") == "Z" else "XY"
+        if is_truss_mode:
+            st.caption(
+                f"📐 Plano ativo da Treliça 2D: **{active_plane}** "
+                f"({'Z constante' if active_plane == 'XY' else 'Y constante'}). "
+                "Altere o eixo vertical acima para `Y` (plano XY) ou `Z` (plano XZ)."
+            )
 
         u1, u2 = st.columns(2)
         with u1:
@@ -1036,7 +1117,13 @@ def main() -> None:
         )
 
         with tab_nos:
-            st.caption("Adicione, edite ou remova nós com suas coordenadas globais (X, Y, Z).")
+            if is_truss_mode:
+                const_coord = "Z = 0" if active_plane == "XY" else "Y = 0"
+                st.caption(
+                    f"Treliça 2D no plano **{active_plane}**: informe os nós mantendo **{const_coord}** (coordenada fora do plano constante)."
+                )
+            else:
+                st.caption("Adicione, edite ou remova nós com suas coordenadas globais (X, Y, Z).")
             edited_nos = st.data_editor(
                 base_dfs["nos"],
                 num_rows="dynamic",
@@ -1052,15 +1139,22 @@ def main() -> None:
             )
 
         with tab_barras:
-            st.caption(
-                "Eixo local `x` sempre aponta de `no_i → no_j`. "
-                "Opcionalmente informe `eixo_y_local` e/ou `eixo_z_local` (ex.: `+Z`, `0, 1, 0`) "
-                "ou `rotacao_x_graus` (deixe vazio para usar o eixo vertical global / padrão automático)."
-            )
+            if is_truss_mode:
+                st.caption(
+                    "Em **Treliça 2D**, todas as barras são modeladas como elementos bi-rotulados (apenas esforço axial `N`, de `no_i → no_j`)."
+                )
+            else:
+                st.caption(
+                    "Eixo local `x` sempre aponta de `no_i → no_j`. "
+                    "Opcionalmente informe `eixo_y_local` e/ou `eixo_z_local` (ex.: `+Z`, `0, 1, 0`) "
+                    "ou `rotacao_x_graus` (deixe vazio para usar o eixo vertical global / padrão automático)."
+                )
+            barras_order = ["id", "no_i", "no_j", "E", "A"] if is_truss_mode else None
             edited_barras = st.data_editor(
                 base_dfs["barras"],
                 num_rows="dynamic",
                 hide_index=True,
+                column_order=barras_order,
                 key=f"ed_barras_{ver}",
                 column_config={
                     "id": st.column_config.TextColumn("Barra (id)"),
@@ -1100,11 +1194,17 @@ def main() -> None:
             )
 
         with tab_apoios:
-            st.caption("Marque os graus de liberdade globais restringidos em cada nó de apoio.")
+            if is_truss_mode:
+                st.caption(f"Marque as translações restringidas no plano **{active_plane}** (restrições fora do plano são aplicadas automaticamente).")
+                apoios_order = ["no", "DX", "DY", "descricao"] if active_plane == "XY" else ["no", "DX", "DZ", "descricao"]
+            else:
+                st.caption("Marque os graus de liberdade globais restringidos em cada nó de apoio.")
+                apoios_order = None
             edited_apoios = st.data_editor(
                 base_dfs["apoios"],
                 num_rows="dynamic",
                 hide_index=True,
+                column_order=apoios_order,
                 key=f"ed_apoios_{ver}",
                 column_config={
                     "no": st.column_config.TextColumn("Nó"),
@@ -1120,11 +1220,18 @@ def main() -> None:
             )
 
         with tab_cargas:
-            st.markdown("**Cargas Nodais Globais**")
+            if is_truss_mode:
+                st.markdown(f"**Cargas Nodais no Plano {active_plane}**")
+                st.caption("Em treliças 2D, as forças são aplicadas exclusivamente nos nós (sem momentos e sem cargas distribuídas nas barras).")
+                cnod_order = ["no", "FX", "FY"] if active_plane == "XY" else ["no", "FX", "FZ"]
+            else:
+                st.markdown("**Cargas Nodais Globais**")
+                cnod_order = None
             edited_cnod = st.data_editor(
                 base_dfs["cnod"],
                 num_rows="dynamic",
                 hide_index=True,
+                column_order=cnod_order,
                 key=f"ed_cnod_{ver}",
                 column_config={
                     "no": st.column_config.TextColumn("Nó"),
@@ -1138,41 +1245,45 @@ def main() -> None:
                 **_stretch_kw(st.data_editor),
             )
 
-            st.markdown("**Cargas Distribuídas nas Barras**")
-            st.caption(
-                "Direções maiúsculas (`FX, FY, FZ`) referem-se aos eixos globais; minúsculas (`Fx, Fy, Fz`) aos eixos locais da barra. "
-                "Deixe `x1` e `x2` vazios para aplicar em toda a barra `[0, L]`."
-            )
-            edited_cdist = st.data_editor(
-                base_dfs["cdist"],
-                num_rows="dynamic",
-                hide_index=True,
-                key=f"ed_cdist_{ver}",
-                column_config={
-                    "barra": st.column_config.TextColumn("Barra"),
-                    "direcao": st.column_config.SelectboxColumn("Direção", options=DIST_LOAD_DIRS, default="FZ"),
-                    "w1": st.column_config.NumberColumn(f"w1 ({forca_in}/{comp_in})", format="%.4g", default=0.0),
-                    "w2": st.column_config.NumberColumn(f"w2 ({forca_in}/{comp_in})", format="%.4g", default=0.0),
-                    "x1": st.column_config.NumberColumn(f"x1 ({comp_in})", format="%.4g"),
-                    "x2": st.column_config.NumberColumn(f"x2 ({comp_in})", format="%.4g"),
-                },
-                **_stretch_kw(st.data_editor),
-            )
+            if is_truss_mode:
+                edited_cdist = base_dfs["cdist"].iloc[0:0]
+                edited_cconc = base_dfs["cconc"].iloc[0:0]
+            else:
+                st.markdown("**Cargas Distribuídas nas Barras**")
+                st.caption(
+                    "Direções maiúsculas (`FX, FY, FZ`) referem-se aos eixos globais; minúsculas (`Fx, Fy, Fz`) aos eixos locais da barra. "
+                    "Deixe `x1` e `x2` vazios para aplicar em toda a barra `[0, L]`."
+                )
+                edited_cdist = st.data_editor(
+                    base_dfs["cdist"],
+                    num_rows="dynamic",
+                    hide_index=True,
+                    key=f"ed_cdist_{ver}",
+                    column_config={
+                        "barra": st.column_config.TextColumn("Barra"),
+                        "direcao": st.column_config.SelectboxColumn("Direção", options=DIST_LOAD_DIRS, default="FZ"),
+                        "w1": st.column_config.NumberColumn(f"w1 ({forca_in}/{comp_in})", format="%.4g", default=0.0),
+                        "w2": st.column_config.NumberColumn(f"w2 ({forca_in}/{comp_in})", format="%.4g", default=0.0),
+                        "x1": st.column_config.NumberColumn(f"x1 ({comp_in})", format="%.4g"),
+                        "x2": st.column_config.NumberColumn(f"x2 ({comp_in})", format="%.4g"),
+                    },
+                    **_stretch_kw(st.data_editor),
+                )
 
-            st.markdown("**Cargas Concentradas no Vão das Barras (opcional)**")
-            edited_cconc = st.data_editor(
-                base_dfs["cconc"],
-                num_rows="dynamic",
-                hide_index=True,
-                key=f"ed_cconc_{ver}",
-                column_config={
-                    "barra": st.column_config.TextColumn("Barra"),
-                    "direcao": st.column_config.SelectboxColumn("Direção", options=PT_LOAD_DIRS, default="FZ"),
-                    "valor": st.column_config.NumberColumn(f"Valor ({forca_in} ou {forca_in}·{comp_in})", format="%.4g", default=0.0),
-                    "x": st.column_config.NumberColumn(f"x ({comp_in})", format="%.4g", default=0.0),
-                },
-                **_stretch_kw(st.data_editor),
-            )
+                st.markdown("**Cargas Concentradas no Vão das Barras (opcional)**")
+                edited_cconc = st.data_editor(
+                    base_dfs["cconc"],
+                    num_rows="dynamic",
+                    hide_index=True,
+                    key=f"ed_cconc_{ver}",
+                    column_config={
+                        "barra": st.column_config.TextColumn("Barra"),
+                        "direcao": st.column_config.SelectboxColumn("Direção", options=PT_LOAD_DIRS, default="FZ"),
+                        "valor": st.column_config.NumberColumn(f"Valor ({forca_in} ou {forca_in}·{comp_in})", format="%.4g", default=0.0),
+                        "x": st.column_config.NumberColumn(f"x ({comp_in})", format="%.4g", default=0.0),
+                    },
+                    **_stretch_kw(st.data_editor),
+                )
 
     # =========================================================================
     # MONTAGEM DO JSON ATUAL, DOWNLOAD E VALIDAÇÃO
@@ -1223,31 +1334,137 @@ def main() -> None:
     # =========================================================================
     # EXECUÇÃO DO SOLVER (REAPROVEITANDO INTEGRALMENTE solver.py)
     # =========================================================================
+    truss_mode = is_truss_2d(current_data)
     try:
         model, node_coords, rotations_used, axis_sources = build_and_solve_model(current_data)
         results_map: dict[str, MemberResults] = {
-            str(b["id"]): build_member_results(model, str(b["id"]), rotations_used[str(b["id"])], axis_sources[str(b["id"])])
+            str(b["id"]): build_member_results(
+                model, str(b["id"]), rotations_used[str(b["id"])], axis_sources[str(b["id"])], is_truss=truss_mode
+            )
             for b in current_data["barras"]
         }
         reactions, sum_F, sum_M = compute_reactions_and_equilibrium(model, current_data, node_coords)
-        transfers = compute_corner_transfers(model, results_map, current_data)
+        transfers = [] if truss_mode else compute_corner_transfers(model, results_map, current_data)
     except Exception as exc:
-        st.error(
-            f"Não foi possível resolver o sistema estrutural ({type(exc).__name__}: {exc}).\n\n"
-            "Verifique se a estrutura não é hipostática (apoios insuficientes), se não há barra com "
-            "giro axial livre (`Rxi` e `Rxj` simultaneamente marcados) ou se os eixos locais formam um triedro dextrógiro."
-        )
-        preview = build_geometric_preview_data(current_data)
-        if preview is not None:
-            p_coords, p_results = preview
-            st.subheader("1. Pré-visualização Geométrica do Modelo 3D (Corrija apoios/eixos acima)")
-            fig_preview = build_structure_3d_figure(None, current_data, p_coords, p_results)  # type: ignore[arg-type]
-            st.plotly_chart(fig_preview, key="preview_3d", **_stretch_kw(st.plotly_chart))
+        if truss_mode:
+            st.error(
+                f"Não foi possível resolver a treliça 2D ({type(exc).__name__}: {exc}).\n\n"
+                "Verifique se os apoios no plano impedem translações e rotações de corpo rígido (mínimo 3 restrições não concorrentes/paralelas) "
+                "e se a malha triangular é cinematicamente estável."
+            )
+            preview = build_geometric_preview_data(current_data)
+            if preview is not None:
+                p_coords, p_results = preview
+                st.subheader("1. Pré-visualização Geométrica da Treliça 2D (Corrija apoios/barras acima)")
+                fig_preview = build_truss_model_figure(current_data, p_coords, p_results)
+                st.plotly_chart(fig_preview, key="preview_truss_2d", **_stretch_kw(st.plotly_chart))
+        else:
+            st.error(
+                f"Não foi possível resolver o sistema estrutural ({type(exc).__name__}: {exc}).\n\n"
+                "Verifique se a estrutura não é hipostática (apoios insuficientes), se não há barra com "
+                "giro axial livre (`Rxi` e `Rxj` simultaneamente marcados) ou se os eixos locais formam um triedro dextrógiro."
+            )
+            preview = build_geometric_preview_data(current_data)
+            if preview is not None:
+                p_coords, p_results = preview
+                st.subheader("1. Pré-visualização Geométrica do Modelo 3D (Corrija apoios/eixos acima)")
+                fig_preview = build_structure_3d_figure(None, current_data, p_coords, p_results)  # type: ignore[arg-type]
+                st.plotly_chart(fig_preview, key="preview_3d", **_stretch_kw(st.plotly_chart))
         return
 
     uF = current_data["unidades"].get("forca", "kN")
     uL = current_data["unidades"].get("comprimento", "m")
     uM = f"{uF}·{uL}"
+
+    if truss_mode:
+        plane = detect_truss_plane(current_data)
+        in_dofs = ("DX", "DY") if plane == "XY" else ("DX", "DZ")
+
+        # =====================================================================
+        # TRELIÇA 2D — 1. RESUMO DA GEOMETRIA E MODELO 2D (SEM DEFORMAÇÕES)
+        # =====================================================================
+        st.header(f"1. Modelo da Treliça 2D (Plano {plane})")
+        st.info("Confira nós, sentido `i → j` das barras, apoios no plano e cargas nodais aplicadas.")
+        fig_truss_model = build_truss_model_figure(current_data, node_coords, results_map)
+        st.plotly_chart(fig_truss_model, key="truss_model_2d", **_stretch_kw(st.plotly_chart))
+
+        with st.expander("🧭 Resumo Geométrico das Barras (i → j)", expanded=False):
+            truss_geom_rows = [
+                {
+                    "Barra": res.member_id,
+                    "Sentido (i → j)": f"{res.node_i} → {res.node_j}",
+                    f"L ({uL})": round(res.length, 4),
+                    "Direção x_loc (i → j)": vec_str(res.x_loc, 3),
+                }
+                for res in results_map.values()
+            ]
+            st.dataframe(pd.DataFrame(truss_geom_rows), hide_index=True, **_stretch_kw(st.dataframe))
+
+        # =====================================================================
+        # TRELIÇA 2D — 2. REAÇÕES DE APOIO E EQUILÍBRIO GLOBAL
+        # =====================================================================
+        st.header("2. Reações de Apoio e Prova de Equilíbrio Global")
+        ok_eq = float(np.linalg.norm(sum_F)) < 1e-5 and float(np.linalg.norm(sum_M)) < 1e-5
+        eq_msg = (
+            f"Equilíbrio Global Verificado (em relação à origem global O) — "
+            f"ΣFx = {clean_val(sum_F[0]):+.3e} {uF} | "
+            f"ΣFy = {clean_val(sum_F[1]):+.3e} {uF} | "
+            f"ΣFz = {clean_val(sum_F[2]):+.3e} {uF} | "
+            f"ΣMx = {clean_val(sum_M[0]):+.3e} {uM} | "
+            f"ΣMy = {clean_val(sum_M[1]):+.3e} {uM} | "
+            f"ΣMz = {clean_val(sum_M[2]):+.3e} {uM}"
+        )
+        if ok_eq:
+            st.success(f"✅ {eq_msg}")
+        else:
+            st.error(f"⚠️ Resíduo de equilíbrio detectado: {eq_msg}")
+
+        c_eq1, c_eq2, c_eq3, c_eq4, c_eq5, c_eq6 = st.columns(6)
+        c_eq1.metric(f"ΣFx ({uF})", f"{clean_val(sum_F[0]):.2e}")
+        c_eq2.metric(f"ΣFy ({uF})", f"{clean_val(sum_F[1]):.2e}")
+        c_eq3.metric(f"ΣFz ({uF})", f"{clean_val(sum_F[2]):.2e}")
+        c_eq4.metric(f"ΣMx ({uM})", f"{clean_val(sum_M[0]):.2e}")
+        c_eq5.metric(f"ΣMy ({uM})", f"{clean_val(sum_M[1]):.2e}")
+        c_eq6.metric(f"ΣMz ({uM})", f"{clean_val(sum_M[2]):.2e}")
+
+        truss_sup_map = {
+            str(ap["no"]): ", ".join(d for d in in_dofs if ap.get(d, False))
+            for ap in current_data["apoios"]
+        }
+        truss_rxn_rows = [
+            {
+                "Nó": nid,
+                "Restrições no plano": truss_sup_map.get(nid, ""),
+                f"Rx ({uF})": round(rxn["FX"], 4),
+                f"Ry ({uF})": round(rxn["FY"], 4),
+                f"Rz ({uF})": round(rxn["FZ"], 4),
+            }
+            for nid, rxn in reactions.items()
+        ]
+        st.dataframe(pd.DataFrame(truss_rxn_rows), hide_index=True, **_stretch_kw(st.dataframe))
+
+        # =====================================================================
+        # TRELIÇA 2D — 3. ESFORÇO NORMAL N (TRAÇÃO + / COMPRESSÃO -)
+        # =====================================================================
+        st.header("3. Esforço Normal N nas Barras — Tração (+) vs. Compressão (-)")
+        fig_truss_n = build_truss_normal_figure(current_data, node_coords, results_map)
+        st.plotly_chart(fig_truss_n, key="truss_normal_2d", **_stretch_kw(st.plotly_chart))
+
+        normal_rows = []
+        for b in current_data["barras"]:
+            res = results_map[str(b["id"])]
+            n_val = clean_val(eval_member_effort(res, "N", 0.0))
+            normal_rows.append(
+                {
+                    "Barra": res.member_id,
+                    "Sentido (i → j)": f"{res.node_i} → {res.node_j}",
+                    f"L ({uL})": round(res.length, 4),
+                    f"Esforço Normal N ({uF})": f"{n_val:+.4f}",
+                    "Solicitação Axial": classify_axial_force(n_val),
+                }
+            )
+        st.dataframe(pd.DataFrame(normal_rows), hide_index=True, **_stretch_kw(st.dataframe))
+        return
 
     # =========================================================================
     # RESULTADO 1: MODELO 3D INTERATIVO DE VALIDAÇÃO
