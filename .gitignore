@@ -1,0 +1,17 @@
+# Ambiente virtual Python
+.venv/
+venv/
+ENV/
+
+# Bytecodes e cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Relatórios HTML temporários gerados localmente
+gabaritos/*.html
+
+# Arquivos locais do sistema e segredos do Streamlit
+.streamlit/secrets.toml
+.DS_Store
+Thumbs.db
