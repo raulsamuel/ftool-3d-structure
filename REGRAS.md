@@ -36,13 +36,13 @@ Sempre que o usuário enviar uma imagem (ou enunciado) de exercício de **Grelha
 - **Triedro dextrógiro `(x, y, z)`:** eixos locais ortogonais obedecendo rigorosamente à **regra da mão direita**:
   $$\hat{x} \times \hat{y} = \hat{z}$$
   Os vetores unitários `(x_loc, y_loc, z_loc)` são extraídos diretamente da matriz de rotação `T[0:3, 0:3]` de cada barra no `PyNiteFEA`, respeitando primeiro `"eixos_locais"` da barra e usando `"eixo_vertical"` apenas se explicitamente definido na questão.
-- **Acoplamento dos esforços solicitantes:**
-  - `N`: Esforço Normal ao longo de `x` local (`+` tração, `-` compressão).
-  - `T` (ou `Mx`): Momento Torçor em torno de `x` local pela regra da mão direita na face positiva `+x`.
-  - `Vy` (cortante em `y` local) $\longleftrightarrow$ `Mz` (momento fletor em torno de `z` local), com $\frac{dM_z}{dx} = V_y$.
-  - `Vz` (cortante em `z` local) $\longleftrightarrow$ `My` (momento fletor em torno de `y` local), com $\frac{dM_y}{dx} = -V_z$.
+- **Acoplamento dos esforços solicitantes (convenção estrita Slide 7 / face `+x`):**
+  - `N`: Esforço Normal ao longo de `x` local (`+` tração na face `+x`, `-` compressão).
+  - `Mt` (`T`): Momento Torçor em torno de `x` local pela regra da mão direita na face positiva `+x`.
+  - `Qy` (cortante no sentido `+y` na face `+x`) $\longleftrightarrow$ `Mz` (momento fletor em torno de `z` local), com $\frac{dQ_y}{dx} = -q_y$ e $\frac{dM_z}{dx} = +Q_y$.
+  - `Qz` (cortante no sentido `+z` na face `+x`) $\longleftrightarrow$ `My` (momento fletor em torno de `y` local), com $\frac{dQ_z}{dx} = -q_z$ e $\frac{dM_y}{dx} = +Q_z$.
 - **Fibra tracionada e traçado dos diagramas de momento fletor:**
-  - `Mz > 0` traciona a face `-y` local; `Mz < 0` traciona a face `+y` local.
+  - `Mz > 0` traciona a face `+y` local (fibras inferiores quando `+y` aponta para baixo); `Mz < 0` traciona a face `-y` local.
   - `My > 0` traciona a face `+z` local; `My < 0` traciona a face `-z` local.
   - Os diagramas de `Mz` e `My` são sempre plotados **do lado da fibra tracionada**, validados pelo sentido físico da deformada da barra.
 

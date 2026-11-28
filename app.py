@@ -21,6 +21,7 @@ import streamlit as st
 
 # Importar solver primeiro garante configuração de MPLCONFIGDIR antes do PyNiteFEA
 from solver import (
+    EFFORT_DISPLAY_LABELS,
     EPS,
     MemberResults,
     build_and_solve_model,
@@ -66,9 +67,9 @@ DIST_LOAD_DIRS = ["FX", "FY", "FZ", "Fx", "Fy", "Fz"]
 PT_LOAD_DIRS = ["FX", "FY", "FZ", "Fx", "Fy", "Fz", "MX", "MY", "MZ", "Mx", "My", "Mz"]
 EFFORTS_META = [
     ("N", "Esforço Normal N", "force", False),
-    ("Vy", "Cortante Vy", "force", False),
-    ("Vz", "Cortante Vz", "force", False),
-    ("T", "Momento Torçor T = Mx", "moment", False),
+    ("Vy", "Cortante Qy", "force", False),
+    ("Vz", "Cortante Qz", "force", False),
+    ("T", "Momento Torçor Mt", "moment", False),
     ("My", "Momento Fletor My (Lado da Fibra Tracionada)", "moment", True),
     ("Mz", "Momento Fletor Mz (Lado da Fibra Tracionada)", "moment", True),
 ]
@@ -946,9 +947,9 @@ def main() -> None:
 
     st.title("🏗️ Ftool 3D Manual — Pórticos Espaciais e Grelhas")
     st.caption(
-        "Motor matricial **PyNiteFEA** com convenção **EESC-USP / Prof. Humberto Breves Coda**: "
-        "eixo local `x` de `i → j`, triedro dextrógiro (`x × y = z`), equações exatas em `x ∈ [0, L]` "
-        "e diagramas de momento fletor traçados do lado da **fibra tracionada**."
+        "Motor matricial **PyNiteFEA** com convenção estrita do **Slide 7 / Prof. Humberto Breves Coda (EESC-USP)**: "
+        "eixo local `x` de `i → j`, triedro dextrógiro (`x × y = z`), cortantes `Qy, Qz` no sentido `+y, +z` na face `+x`, "
+        "`Mt` em `+x`, `Mz > 0` tracionando `+y` (`dMz/dx = +Qy`), `My > 0` tracionando `+z` (`dMy/dx = +Qz`) e diagramas fletores do lado da **fibra tracionada**."
     )
 
     # =========================================================================
@@ -1552,7 +1553,7 @@ def main() -> None:
                         {
                             "Barra": item["barra"],
                             "Extremidade": item["extremidade"],
-                            f"T ({uM})": round(item["T"], 4),
+                            f"Mt ({uM})": round(item["T"], 4),
                             f"My ({uM})": round(item["My"], 4),
                             f"Mz ({uM})": round(item["Mz"], 4),
                             f"M_global_interno ({uM})": vec_str(item["M_glob_interno"], 3),
@@ -1571,25 +1572,27 @@ def main() -> None:
         "Modo de exibição dos diagramas",
         options=[
             "Automático",
-            "Apenas Grelha (Vy, Mz, T)",
-            "Todos os 6 Esforços (N, Vy, Vz, T, My, Mz)",
+            "Apenas Grelha (Qy, Mz, Mt)",
+            "Todos os 6 Esforços (N, Qy, Qz, Mt, My, Mz)",
             "Esforço Individual",
         ],
         horizontal=True,
-        help="No modo Automático, grelhas puras mostram apenas Vy, Mz e T; pórticos mostram todos os 6 esforços.",
+        help="No modo Automático, grelhas puras mostram apenas Qy, Mz e Mt; pórticos mostram todos os 6 esforços.",
     )
 
     if view_mode == "Automático":
         active_efforts = list(GRID_EFFORTS) if pure_grid else [m[0] for m in EFFORTS_META]
-    elif view_mode == "Apenas Grelha (Vy, Mz, T)":
+    elif view_mode == "Apenas Grelha (Qy, Mz, Mt)":
         active_efforts = list(GRID_EFFORTS)
-    elif view_mode == "Todos os 6 Esforços (N, Vy, Vz, T, My, Mz)":
+    elif view_mode == "Todos os 6 Esforços (N, Qy, Qz, Mt, My, Mz)":
         active_efforts = [m[0] for m in EFFORTS_META]
     else:
         chosen_eff = st.selectbox(
             "Selecione o esforço para visualizar em largura total:",
             options=[m[0] for m in EFFORTS_META],
-            format_func=lambda k: next(f"{m[0]} — {m[1]}" for m in EFFORTS_META if m[0] == k),
+            format_func=lambda k: next(
+                f"{EFFORT_DISPLAY_LABELS.get(m[0], m[0])} — {m[1]}" for m in EFFORTS_META if m[0] == k
+            ),
         )
         active_efforts = [chosen_eff]
 
@@ -1642,13 +1645,14 @@ def main() -> None:
                 f"**Eixos locais:** `x = {vec_str(res.x_loc, 3)}`, `y = {vec_str(res.y_loc, 3)}`, `z = {vec_str(res.z_loc, 3)}` "
                 f"— *{res.axis_source}*"
             )
-            st.markdown(f"- **Fibra tracionada `Mz` (`dMz/dx = +Vy`):** {res.tension_info_Mz}")
+            st.markdown(f"- **Fibra tracionada `Mz` (`dMz/dx = +Qy`):** {res.tension_info_Mz}")
             if not show_only_grid_effs:
-                st.markdown(f"- **Fibra tracionada `My` (`dMy/dx = -Vz`):** {res.tension_info_My}")
+                st.markdown(f"- **Fibra tracionada `My` (`dMy/dx = +Qz`):** {res.tension_info_My}")
 
             seg_rows = []
             for seg_idx, seg in enumerate(res.segments, start=1):
                 for eff in table_efforts:
+                    disp_eff = EFFORT_DISPLAY_LABELS.get(eff, eff)
                     coeffs = getattr(seg, eff)
                     unit = uF if meta_by_key[eff][1] == "force" else uM
                     v_xa = clean_val(poly_eval(coeffs, seg.x_a))
@@ -1659,8 +1663,8 @@ def main() -> None:
                     seg_rows.append(
                         {
                             "Trecho": f"T{seg_idx} [{seg.x_a:.4g}, {seg.x_b:.4g}]",
-                            "Esforço": eff,
-                            "Equação (x ∈ [xa, xb])": f"{eff}(x) = {poly_format(coeffs)}",
+                            "Esforço": disp_eff,
+                            "Equação (x ∈ [xa, xb])": f"{disp_eff}(x) = {poly_format(coeffs)}",
                             "Em x = xa": f"{v_xa:+.4g}",
                             "Em x = xb": f"{v_xb:+.4g}",
                             "Mínimo no trecho": f"{clean_val(min_v):+.4g} (x={min_x:.3g})",

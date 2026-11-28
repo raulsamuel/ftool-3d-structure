@@ -39,6 +39,21 @@ EPS = 1e-9
 COMBO_NAME = "Combo 1"
 CASE_NAME = "Case 1"
 
+EFFORT_DISPLAY_LABELS = {
+    "N": "N",
+    "Vy": "Qy",
+    "Vz": "Qz",
+    "T": "Mt",
+    "My": "My",
+    "Mz": "Mz",
+}
+EFFORT_KEY_ALIASES = {
+    "Qy": "Vy",
+    "Qz": "Vz",
+    "Mt": "T",
+    "Mx": "T",
+}
+
 
 @dataclass
 class PolynomialSegment:
@@ -741,18 +756,19 @@ def build_member_results(
                     elif comp == 2:
                         M_esq[1, :] += +p_m
 
-        # Convenção EESC-USP / Coda na face +x:
-        # N = -F_esq_x | T = -M_esq_x | Vy = +F_esq_y | Mz = -M_esq_z (dMz/dx = +Vy)
-        # Vz = +F_esq_z | My = -M_esq_y (dMy/dx = -Vz)
+        # Convenção estrita Slide 7 / Prof. Humberto Breves Coda (face +x):
+        # N  = -F_esq_x | Qy = -F_esq_y (+y na face +x) | Qz = -F_esq_z (+z na face +x)
+        # Mt = -M_esq_x | My = -M_esq_y (+z tracionado, dMy/dx = +Qz)
+        # Mz = +M_esq_z (+y tracionado, dMz/dx = +Qy)
         seg = PolynomialSegment(
             x_a=xa,
             x_b=xb,
             N=-F_esq[0].copy(),
-            Vy=+F_esq[1].copy(),
-            Vz=+F_esq[2].copy(),
+            Vy=-F_esq[1].copy(),
+            Vz=-F_esq[2].copy(),
             T=-M_esq[0].copy(),
             My=-M_esq[1].copy(),
-            Mz=-M_esq[2].copy(),
+            Mz=+M_esq[2].copy(),
         )
         segments.append(seg)
 
@@ -760,11 +776,11 @@ def build_member_results(
     last = segments[-1]
     res_L = np.array([
         poly_eval(last.N, L) - fL[0],
-        -poly_eval(last.Vy, L) - fL[1],
-        -poly_eval(last.Vz, L) - fL[2],
+        poly_eval(last.Vy, L) - fL[1],
+        poly_eval(last.Vz, L) - fL[2],
         poly_eval(last.T, L) - mL[0],
         poly_eval(last.My, L) - mL[1],
-        poly_eval(last.Mz, L) - mL[2],
+        -poly_eval(last.Mz, L) - mL[2],
     ])
     eq_err = float(np.linalg.norm(res_L))
 
@@ -814,6 +830,7 @@ def build_member_results(
 
 def eval_member_effort(res: MemberResults, effort: str, x: float) -> float:
     """Avalia o esforço na posição x ∈ [0, L]. Em descontinuidades internas, avalia pelo limite apropriado."""
+    effort = EFFORT_KEY_ALIASES.get(effort, effort)
     for idx, seg in enumerate(res.segments):
         if seg.x_a - 1e-9 <= x <= seg.x_b + 1e-9:
             return poly_eval(getattr(seg, effort), x)
@@ -825,9 +842,9 @@ def eval_member_effort(res: MemberResults, effort: str, x: float) -> float:
 def describe_tension_side(res: MemberResults, moment_name: str) -> str:
     """
     Identifica explicitamente qual fibra/face está tracionada (eixos locais e globais)
-    e confirma pelo sinal da curvatura da deformada física v''(x) no PyNiteFEA:
-      - Para Mz (flexão em x-y): sigma_x = -Mz * y / Iz  =>  Mz > 0 traciona -y (deformada v_y'' > 0, côncava p/ +y);
-                                                             Mz < 0 traciona +y (deformada v_y'' < 0, côncava p/ -y).
+    e confirma pelo sinal da curvatura da deformada física v''(x) no PyNiteFEA (convenção Slide 7 / Coda):
+      - Para Mz (flexão em x-y): sigma_x = +Mz * y / Iz  =>  Mz > 0 traciona +y (deformada v_y'' < 0, côncava p/ -y);
+                                                             Mz < 0 traciona -y (deformada v_y'' > 0, côncava p/ +y).
       - Para My (flexão em x-z): sigma_x = +My * z / Iy  =>  My > 0 traciona +z (deformada v_z'' < 0, côncava p/ -z);
                                                              My < 0 traciona -z (deformada v_z'' > 0, côncava p/ +z).
     """
@@ -847,9 +864,9 @@ def describe_tension_side(res: MemberResults, moment_name: str) -> str:
 
     def face_desc(sign: int) -> str:
         if moment_name == "Mz":
-            # Mz > 0 -> face -y tracionada; Mz < 0 -> face +y tracionada
-            local_face = "-y" if sign > 0 else "+y"
-            g_vec = -res.y_loc if sign > 0 else res.y_loc
+            # Mz > 0 -> face +y tracionada; Mz < 0 -> face -y tracionada
+            local_face = "+y" if sign > 0 else "-y"
+            g_vec = res.y_loc if sign > 0 else -res.y_loc
         else:
             # My > 0 -> face +z tracionada; My < 0 -> face -z tracionada
             local_face = "+z" if sign > 0 else "-z"
@@ -866,13 +883,13 @@ def describe_tension_side(res: MemberResults, moment_name: str) -> str:
 
     if min_v >= -1e-7:
         side = face_desc(+1)
-        curv_ok = "deformada côncava para +y" if (moment_name == "Mz" and curv_val >= -1e-9) else (
+        curv_ok = "deformada côncava para -y" if (moment_name == "Mz" and curv_val <= 1e-9) else (
             "deformada côncava para -z" if (moment_name == "My" and curv_val <= 1e-9) else "curvatura verificada"
         )
         return f"Sempre {moment_name} >= 0 -> traciona {side} ({curv_ok})"
     if max_v <= 1e-7:
         side = face_desc(-1)
-        curv_ok = "deformada côncava para -y" if (moment_name == "Mz" and curv_val <= 1e-9) else (
+        curv_ok = "deformada côncava para +y" if (moment_name == "Mz" and curv_val >= -1e-9) else (
             "deformada côncava para +z" if (moment_name == "My" and curv_val >= -1e-9) else "curvatura verificada"
         )
         return f"Sempre {moment_name} <= 0 -> traciona {side} ({curv_ok})"
@@ -991,8 +1008,8 @@ def compute_corner_transfers(
             T_val = clean_val(eval_member_effort(res, "T", x_eval))
             My_val = clean_val(eval_member_effort(res, "My", x_eval))
             Mz_val = clean_val(eval_member_effort(res, "Mz", x_eval))
-            # Vetor momento interno no referencial global: M_glob = T*x_loc + My*y_loc + Mz*z_loc
-            M_glob = T_val * res.x_loc + My_val * res.y_loc + Mz_val * res.z_loc
+            # Vetor momento interno na face +x no referencial global: M_glob = Mt*x_loc + My*y_loc - Mz*z_loc
+            M_glob = T_val * res.x_loc + My_val * res.y_loc - Mz_val * res.z_loc
             # Nota de sinal no nó: barra entrando no nó (+x chega) exerce M_int no nó; barra saindo (-x) exerce -M_int
             sign_on_node = +1.0 if end == "j" else -1.0
             entries.append({
@@ -1173,6 +1190,7 @@ def print_terminal_report(
         for seg_idx, seg in enumerate(res.segments, start=1):
             print(f"      Trecho {seg_idx}: x ∈ [{seg.x_a:.4g}, {seg.x_b:.4g}] {uL}")
             for eff, unit in efforts_order:
+                disp_eff = EFFORT_DISPLAY_LABELS.get(eff, eff)
                 coeffs = getattr(seg, eff)
                 v0 = clean_val(poly_eval(coeffs, seg.x_a))
                 vL = clean_val(poly_eval(coeffs, seg.x_b))
@@ -1184,12 +1202,12 @@ def print_terminal_report(
                 if abs(max_v - max(v0, vL)) > 1e-6 or abs(min_v - min(v0, vL)) > 1e-6:
                     extra = f" | mín={clean_val(min_v):+.4g} (x={min_x:.3g}), máx={clean_val(max_v):+.4g} (x={max_x:.3g})"
                 print(
-                    f"        {eff:<2s}(x) = {expr:<24s} {unit:<6s} | "
+                    f"        {disp_eff:<2s}(x) = {expr:<24s} {unit:<6s} | "
                     f"x={seg.x_a:.3g}: {v0:+.4g} | x={seg.x_b:.3g}: {vL:+.4g}{extra}"
                 )
 
-        print(f"      [Fibra Tracionada Mz (acoplado a Vy)]: {res.tension_info_Mz}")
-        print(f"      [Fibra Tracionada My (acoplado a Vz)]: {res.tension_info_My}")
+        print(f"      [Fibra Tracionada Mz (acoplado a Qy)]: {res.tension_info_Mz}")
+        print(f"      [Fibra Tracionada My (acoplado a Qz)]: {res.tension_info_My}")
 
     # 4. Transferência vetorial de momentos nos nós de canto
     print("\n4. TRANSFERÊNCIA VETORIAL DE MOMENTOS NOS NÓS DE CANTO")
@@ -1204,11 +1222,41 @@ def print_terminal_report(
                 sum_eq += item["M_glob_no_equilibrio"]
                 print(
                     f"    - Barra {item['barra']} ({item['extremidade']}): "
-                    f"T={item['T']:+.4g}, My={item['My']:+.4g}, Mz={item['Mz']:+.4g} {uM} "
+                    f"Mt={item['T']:+.4g}, My={item['My']:+.4g}, Mz={item['Mz']:+.4g} {uM} "
                     f"-> M_global_interno = {vec_str(item['M_glob_interno'], 3)} {uM}"
                 )
             print(f"    Equilíbrio vetorial de momentos no nó {tr['no']}: ΣM_nó = {vec_str(sum_eq, 6)} {uM}")
     print("\n" + sep)
+
+
+def _scene_camera_for_data(
+    data: dict[str, Any],
+    node_coords: dict[str, np.ndarray],
+) -> dict[str, Any] | None:
+    """Define câmera 3D coerente quando +Y é vertical (para cima ou para baixo, ex.: grelhas no plano XZ)."""
+    eixo_v = str(data.get("eixo_vertical") or "").strip().upper()
+    if eixo_v == "-Y":
+        return dict(up=dict(x=0, y=-1, z=0), eye=dict(x=0.85, y=-1.05, z=-1.65))
+    if eixo_v == "Y":
+        ys = [float(p[1]) for p in node_coords.values()]
+        is_xz_grid = len(ys) > 0 and (max(ys) - min(ys)) < 1e-6
+        if is_xz_grid:
+            fy_sum = 0.0
+            for _no, direction, val in expand_nodal_loads(data.get("cargas_nodais", [])):
+                if direction == "FY":
+                    fy_sum += float(val)
+            for dist in data.get("cargas_distribuidas_barra", []):
+                if str(dist.get("direcao")) == "FY":
+                    fy_sum += float(dist.get("w1", 0.0)) + float(dist.get("w2", dist.get("w1", 0.0)))
+            for pt in data.get("cargas_concentradas_barra", []):
+                if str(pt.get("direcao")) == "FY":
+                    fy_sum += float(pt.get("valor", 0.0))
+            if fy_sum > 1e-6:
+                return dict(up=dict(x=0, y=-1, z=0), eye=dict(x=0.85, y=-1.05, z=-1.65))
+        return dict(up=dict(x=0, y=1, z=0), eye=dict(x=1.35, y=1.05, z=1.55))
+    if eixo_v == "-Z":
+        return dict(up=dict(x=0, y=0, z=-1), eye=dict(x=1.35, y=-1.35, z=-1.05))
+    return None
 
 
 def _cube_ranges(points: np.ndarray, pad_frac: float = 0.25) -> dict[str, list[float]]:
@@ -1479,14 +1527,18 @@ def build_structure_3d_figure(
             all_pts_for_bounds.append(np.array([start, pos]))
 
     bounds = _cube_ranges(np.vstack(all_pts_for_bounds))
+    scene_cfg: dict[str, Any] = dict(
+        xaxis=dict(title=f"X ({uL})", range=bounds["x"]),
+        yaxis=dict(title=f"Y ({uL})", range=bounds["y"]),
+        zaxis=dict(title=f"Z ({uL})", range=bounds["z"]),
+        aspectmode="cube",
+    )
+    cam = _scene_camera_for_data(data, node_coords)
+    if cam is not None:
+        scene_cfg["camera"] = cam
     fig.update_layout(
         title=f"Modelo 3D de Validação — {data['titulo']}<br><sup>Tríade no meio de cada barra: x (vermelho), y (verde), z (azul)</sup>",
-        scene=dict(
-            xaxis=dict(title=f"X ({uL})", range=bounds["x"]),
-            yaxis=dict(title=f"Y ({uL})", range=bounds["y"]),
-            zaxis=dict(title=f"Z ({uL})", range=bounds["z"]),
-            aspectmode="cube",
-        ),
+        scene=scene_cfg,
         height=640,
         margin=dict(l=10, r=10, t=65, b=10),
         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
@@ -1504,11 +1556,13 @@ def build_diagram_figure(
     tension_side_plot: bool = False,
 ) -> go.Figure:
     """
-    Constrói um diagrama 3D interativo para o esforço especificado.
+    Constrói um diagrama 3D interativo para o esforço especificado (convenção Slide 7 / Coda).
     Quando `tension_side_plot=True` (para fletores Mz e My):
-      - Mz > 0 -> plota do lado -y_loc (fibra tracionada); Mz < 0 -> +y_loc.
+      - Mz > 0 -> plota do lado +y_loc (fibra tracionada); Mz < 0 -> -y_loc.
       - My > 0 -> plota do lado +z_loc (fibra tracionada); My < 0 -> -z_loc.
     """
+    effort_key = EFFORT_KEY_ALIASES.get(effort, effort)
+    disp_lbl = EFFORT_DISPLAY_LABELS.get(effort_key, effort_key)
     fig = go.Figure()
     coords_arr = np.array(list(node_coords.values()), dtype=float)
     span = max(float(np.max(coords_arr.max(axis=0) - coords_arr.min(axis=0))), 1.0)
@@ -1517,7 +1571,7 @@ def build_diagram_figure(
     max_abs = 0.0
     for res in results_map.values():
         for seg in res.segments:
-            coeffs = getattr(seg, effort)
+            coeffs = getattr(seg, effort_key)
             for x in np.linspace(seg.x_a, seg.x_b, 25):
                 max_abs = max(max_abs, abs(poly_eval(coeffs, float(x))))
     scale = (0.26 * span / max_abs) if max_abs > 1e-9 else 0.0
@@ -1540,22 +1594,22 @@ def build_diagram_figure(
         )
 
         # Direção perpendicular de plotagem no espaço 3D
-        if effort == "Mz":
-            # Mz > 0 traciona -y_loc; Mz < 0 traciona +y_loc => deslocamento = (-Mz) * y_loc
-            plot_dir = -res.y_loc if tension_side_plot else res.y_loc
-        elif effort == "My":
+        if effort_key == "Mz":
+            # Mz > 0 traciona +y_loc; Mz < 0 traciona -y_loc => deslocamento = (+Mz) * y_loc
+            plot_dir = res.y_loc if tension_side_plot else -res.y_loc
+        elif effort_key == "My":
             # My > 0 traciona +z_loc; My < 0 traciona -z_loc => deslocamento = (+My) * z_loc
             plot_dir = res.z_loc
-        elif effort == "Vy":
+        elif effort_key == "Vy":
             plot_dir = res.y_loc
-        elif effort == "Vz":
+        elif effort_key == "Vz":
             plot_dir = res.z_loc
         else:
-            # N e T: usa o eixo local y_loc da barra
+            # N e Mt: usa o eixo local y_loc da barra
             plot_dir = res.y_loc
 
         for seg_idx, seg in enumerate(res.segments):
-            coeffs = getattr(seg, effort)
+            coeffs = getattr(seg, effort_key)
             xs = np.linspace(seg.x_a, seg.x_b, 25)
             vals = np.array([poly_eval(coeffs, float(x)) for x in xs], dtype=float)
             base_pts = np.array([pi + x * res.x_loc for x in xs], dtype=float)
@@ -1571,7 +1625,7 @@ def build_diagram_figure(
                 color_line = "#0284c7"
 
             hover = [
-                f"Barra {res.member_id} | x={x:.3g} | {effort}={clean_val(v):+.4g} {unit}"
+                f"Barra {res.member_id} | x={x:.3g} | {disp_lbl}={clean_val(v):+.4g} {unit}"
                 for x, v in zip(xs, vals)
             ]
             fig.add_trace(
@@ -1579,7 +1633,7 @@ def build_diagram_figure(
                     x=diag_pts[:, 0], y=diag_pts[:, 1], z=diag_pts[:, 2],
                     mode="lines",
                     line=dict(color=color_line, width=5),
-                    name=f"{effort}" if (idx == 0 and seg_idx == 0) else f"{res.member_id}",
+                    name=f"{disp_lbl}" if (idx == 0 and seg_idx == 0) else f"{res.member_id}",
                     showlegend=(idx == 0 and seg_idx == 0),
                     hovertext=hover,
                     hoverinfo="text",
@@ -1619,7 +1673,7 @@ def build_diagram_figure(
                     continue
                 labeled_x.append(x_lbl)
                 p_lbl = pi + x_lbl * res.x_loc + (v_lbl * scale) * plot_dir
-                txt = f"{abs(v_lbl):.3g}" if tension_side_plot else f"{v_lbl:+.3g}"
+                txt = f"{v_lbl:+.4g}"
                 fig.add_trace(
                     go.Scatter3d(
                         x=[p_lbl[0]], y=[p_lbl[1]], z=[p_lbl[2]],
@@ -1633,14 +1687,18 @@ def build_diagram_figure(
 
     bounds = _cube_ranges(np.vstack(all_pts))
     uL = data["unidades"].get("comprimento", "m")
+    scene_cfg: dict[str, Any] = dict(
+        xaxis=dict(title=f"X ({uL})", range=bounds["x"]),
+        yaxis=dict(title=f"Y ({uL})", range=bounds["y"]),
+        zaxis=dict(title=f"Z ({uL})", range=bounds["z"]),
+        aspectmode="cube",
+    )
+    cam = _scene_camera_for_data(data, node_coords)
+    if cam is not None:
+        scene_cfg["camera"] = cam
     fig.update_layout(
         title=title,
-        scene=dict(
-            xaxis=dict(title=f"X ({uL})", range=bounds["x"]),
-            yaxis=dict(title=f"Y ({uL})", range=bounds["y"]),
-            zaxis=dict(title=f"Z ({uL})", range=bounds["z"]),
-            aspectmode="cube",
-        ),
+        scene=scene_cfg,
         height=540,
         margin=dict(l=10, r=10, t=55, b=10),
     )
@@ -2068,27 +2126,27 @@ def generate_html_report(
     if pure_grid:
         diagrams.append(
             build_diagram_figure(
-                f"Cortante V = Vy ({uF}) — Grelha (com sinal +/-)",
+                f"Cortante Qy ({uF}) — Grelha (com sinal +/-)",
                 "Vy", uF, data, node_coords, results_map, tension_side_plot=False,
             )
         )
         diagrams.append(
             build_diagram_figure(
-                f"Momento Fletor M = Mz ({uM}) — Traçado do Lado da Fibra Tracionada",
+                f"Momento Fletor Mz ({uM}) — Traçado do Lado da Fibra Tracionada",
                 "Mz", uM, data, node_coords, results_map, tension_side_plot=True,
             )
         )
         diagrams.append(
             build_diagram_figure(
-                f"Momento Torçor T = Mx ({uM}) — Regra da Mão Direita (com sinal +/-)",
+                f"Momento Torçor Mt ({uM}) — Regra da Mão Direita (com sinal +/-)",
                 "T", uM, data, node_coords, results_map, tension_side_plot=False,
             )
         )
     else:
         diagrams.append(build_diagram_figure(f"Esforço Normal N ({uF})", "N", uF, data, node_coords, results_map, False))
-        diagrams.append(build_diagram_figure(f"Cortante Vy ({uF})", "Vy", uF, data, node_coords, results_map, False))
-        diagrams.append(build_diagram_figure(f"Cortante Vz ({uF})", "Vz", uF, data, node_coords, results_map, False))
-        diagrams.append(build_diagram_figure(f"Momento Torçor T = Mx ({uM})", "T", uM, data, node_coords, results_map, False))
+        diagrams.append(build_diagram_figure(f"Cortante Qy ({uF})", "Vy", uF, data, node_coords, results_map, False))
+        diagrams.append(build_diagram_figure(f"Cortante Qz ({uF})", "Vz", uF, data, node_coords, results_map, False))
+        diagrams.append(build_diagram_figure(f"Momento Torçor Mt ({uM})", "T", uM, data, node_coords, results_map, False))
         diagrams.append(build_diagram_figure(f"Momento Fletor My ({uM}) — Lado da Fibra Tracionada", "My", uM, data, node_coords, results_map, True))
         diagrams.append(build_diagram_figure(f"Momento Fletor Mz ({uM}) — Lado da Fibra Tracionada", "Mz", uM, data, node_coords, results_map, True))
 
@@ -2111,7 +2169,7 @@ def generate_html_report(
         res = results_map[str(b["id"])]
         for seg_idx, seg in enumerate(res.segments, start=1):
             eqs_html = "<br>".join(
-                f"<code>{ek}(x) = {html.escape(poly_format(getattr(seg, ek)))}</code> "
+                f"<code>{EFFORT_DISPLAY_LABELS.get(ek, ek)}(x) = {html.escape(poly_format(getattr(seg, ek)))}</code> "
                 f"(x={seg.x_a:.3g}: {clean_val(poly_eval(getattr(seg, ek), seg.x_a)):+.4g}; "
                 f"x={seg.x_b:.3g}: {clean_val(poly_eval(getattr(seg, ek), seg.x_b)):+.4g})"
                 for ek in eff_keys
@@ -2134,7 +2192,7 @@ def generate_html_report(
         items = []
         for tr in transfers:
             lines = ", ".join(
-                f"Barra {it['barra']} ({it['extremidade']}): T={it['T']:+.4g}, My={it['My']:+.4g}, Mz={it['Mz']:+.4g} → M_glob={vec_str(it['M_glob_interno'], 2)}"
+                f"Barra {it['barra']} ({it['extremidade']}): Mt={it['T']:+.4g}, My={it['My']:+.4g}, Mz={it['Mz']:+.4g} → M_glob={vec_str(it['M_glob_interno'], 2)}"
                 for it in tr["barras"]
             )
             items.append(f"<li><b>Nó {html.escape(tr['no'])}:</b> {html.escape(lines)}</li>")
