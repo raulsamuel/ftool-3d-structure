@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib
 import inspect
 import json
 import math
@@ -20,8 +21,24 @@ import pandas as pd
 import streamlit as st
 
 # Importar solver primeiro garante configuração de MPLCONFIGDIR antes do PyNiteFEA
+# e recarrega automaticamente no Streamlit Cloud quando solver.py é atualizado via Git push
+import solver as _solver_mod
+
+_SOLVER_PATH = Path(__file__).resolve().parent / "solver.py"
+_solver_mtime = _SOLVER_PATH.stat().st_mtime_ns if _SOLVER_PATH.exists() else None
+if getattr(_solver_mod, "_LOADED_MTIME_NS", None) != _solver_mtime or not hasattr(
+    _solver_mod, "EFFORT_DISPLAY_LABELS"
+):
+    _solver_mod = importlib.reload(_solver_mod)
+    _solver_mod._LOADED_MTIME_NS = _solver_mtime
+
+EFFORT_DISPLAY_LABELS = getattr(
+    _solver_mod,
+    "EFFORT_DISPLAY_LABELS",
+    {"N": "N", "Vy": "Qy", "Vz": "Qz", "T": "Mt", "My": "My", "Mz": "Mz"},
+)
+
 from solver import (
-    EFFORT_DISPLAY_LABELS,
     EPS,
     MemberResults,
     build_and_solve_model,
