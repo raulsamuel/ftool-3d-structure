@@ -17,7 +17,6 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 
 # Importar solver primeiro garante configuração de MPLCONFIGDIR antes do PyNiteFEA
@@ -74,7 +73,6 @@ EFFORTS_META = [
     ("Mz", "Momento Fletor Mz (Lado da Fibra Tracionada)", "moment", True),
 ]
 GRID_EFFORTS = ("Vy", "Mz", "T")
-NEW_NODE_OPT = "➕ Novo nó por coordenadas (X, Y, Z)"
 
 
 def _stretch_kw(func: Any) -> dict[str, Any]:
@@ -722,24 +720,19 @@ def build_geometric_preview_data(
 ) -> tuple[dict[str, np.ndarray], dict[str, MemberResults]] | None:
     """Monta dados geométricos mínimos (eixos locais) para exibir o Modelo 3D mesmo se o solver falhar."""
     try:
-        nos = data.get("nos", [])
-        if not nos:
-            return None
         node_coords = {
             str(n["id"]): np.array([float(n["x"]), float(n["y"]), float(n["z"])], dtype=float)
-            for n in nos
+            for n in data.get("nos", [])
         }
         results_map: dict[str, MemberResults] = {}
         eixo_vertical = data.get("eixo_vertical")
         for b in data.get("barras", []):
             bid = str(b["id"])
             ni, nj = str(b["no_i"]), str(b["no_j"])
-            if ni not in node_coords or nj not in node_coords or ni == nj:
-                continue
             pi, pj = node_coords[ni], node_coords[nj]
             L = float(np.linalg.norm(pj - pi))
             if L < 1e-9:
-                continue
+                return None
             rot = b.get("rotacao_x_graus")
             if rot is not None:
                 x_loc, y_def, z_def = pynite_default_axes(pi, pj)
@@ -774,44 +767,6 @@ def build_geometric_preview_data(
         return node_coords, results_map
     except Exception:
         return None
-
-
-def render_preview_figure(
-    data: dict[str, Any],
-    live_grid_cfg: dict[str, Any],
-    truss_mode: bool,
-    chart_key: str,
-    header_text: str,
-) -> None:
-    """Exibe pré-visualização geométrica com a grade configurável mesmo durante montagem parcial."""
-    preview = build_geometric_preview_data(data)
-    if preview is None:
-        return
-    p_coords, p_results = preview
-    preview_data = dict(data)
-    preview_data["barras"] = [b for b in data.get("barras", []) if str(b["id"]) in p_results]
-    preview_data["cargas_concentradas_barra"] = [
-        pt for pt in data.get("cargas_concentradas_barra", []) if str(pt["barra"]) in p_results
-    ]
-    preview_data["cargas_distribuidas_barra"] = [
-        d for d in data.get("cargas_distribuidas_barra", []) if str(d["barra"]) in p_results
-    ]
-    preview_data["apoios"] = [ap for ap in data.get("apoios", []) if str(ap["no"]) in p_coords]
-    preview_data["cargas_nodais"] = [c for c in data.get("cargas_nodais", []) if str(c["no"]) in p_coords]
-
-    st.subheader(header_text)
-    if truss_mode:
-        plane = "XZ" if str(data.get("eixo_vertical") or "").strip().upper().lstrip("+-") == "Z" else "XY"
-        try:
-            plane = detect_truss_plane(preview_data)
-        except Exception:
-            pass
-        fig_prev = build_truss_model_figure(preview_data, p_coords, p_results)
-        fig_prev = apply_2d_grid_overlay(fig_prev, live_grid_cfg, plane, p_coords)
-    else:
-        fig_prev = build_structure_3d_figure(None, preview_data, p_coords, p_results)  # type: ignore[arg-type]
-        fig_prev = apply_3d_grid_overlay(fig_prev, live_grid_cfg, data.get("eixo_vertical"), p_coords)
-    st.plotly_chart(fig_prev, key=chart_key, **_stretch_kw(st.plotly_chart))
 
 
 def discover_examples() -> tuple[list[Path], Path | None]:
@@ -957,526 +912,19 @@ def get_example_title(path: Path) -> str:
         return path.stem
 
 
-def compute_auto_grid_bounds(df_nos: pd.DataFrame, step: float) -> dict[str, float]:
-    """Calcula limites discretos para a malha 3D envolvendo os nós atuais com folga."""
-    step_val = max(float(step), 0.05)
-    pad = max(step_val, 1.0)
-
-    def _axis_range(vals: list[float]) -> tuple[float, float]:
-        if not vals:
-            lo, hi = 0.0, 4.0 * max(step_val, 1.0)
-        else:
-            lo, hi = min(vals), max(vals)
-        a = math.floor((lo - pad) / step_val) * step_val
-        b = math.ceil((hi + pad) / step_val) * step_val
-        if b - a < 2.0 * step_val:
-            b = a + 2.0 * step_val
-        return round(a, 6), round(b, 6)
-
-    xs = [float(v) for v in pd.to_numeric(df_nos.get("x", pd.Series(dtype=float)), errors="coerce").dropna().tolist()]
-    ys = [float(v) for v in pd.to_numeric(df_nos.get("y", pd.Series(dtype=float)), errors="coerce").dropna().tolist()]
-    zs = [float(v) for v in pd.to_numeric(df_nos.get("z", pd.Series(dtype=float)), errors="coerce").dropna().tolist()]
-    x_min, x_max = _axis_range(xs)
-    y_min, y_max = _axis_range(ys)
-    z_min, z_max = _axis_range(zs)
-    return {
-        "x_min": x_min,
-        "x_max": x_max,
-        "y_min": y_min,
-        "y_max": y_max,
-        "z_min": z_min,
-        "z_max": z_max,
-    }
-
-
-def _grid_ticks(vmin: float, vmax: float, step: float, max_count: int) -> np.ndarray:
-    """Gera sequência de coordenadas respeitando um limite máximo de divisões para manter leveza."""
-    lo, hi = min(vmin, vmax), max(vmin, vmax)
-    span = max(hi - lo, 1e-9)
-    eff_step = max(step, 0.05)
-    n_steps = span / eff_step
-    if n_steps > max_count:
-        mult = max(1, int(math.ceil(n_steps / max_count)))
-        eff_step *= mult
-    start = math.ceil((lo - 1e-9) / eff_step) * eff_step
-    ticks = np.arange(start, hi + 1e-9, eff_step, dtype=float)
-    if len(ticks) == 0:
-        return np.array([lo, hi], dtype=float)
-    return np.round(ticks, 6)
-
-
-def _cubic_bounds_3d(points: np.ndarray, pad_frac: float = 0.15) -> dict[str, list[float]]:
-    mins = points.min(axis=0)
-    maxs = points.max(axis=0)
-    centers = 0.5 * (mins + maxs)
-    span = max(float(np.max(maxs - mins)), 2.0)
-    half = 0.5 * span * (1.0 + pad_frac)
-    return {
-        "x": [float(centers[0] - half), float(centers[0] + half)],
-        "y": [float(centers[1] - half), float(centers[1] + half)],
-        "z": [float(centers[2] - half), float(centers[2] + half)],
-    }
-
-
-def apply_3d_grid_overlay(
-    fig: go.Figure,
-    grid_cfg: dict[str, Any],
-    eixo_vertical: Any,
-    node_coords: dict[str, np.ndarray] | None = None,
-) -> go.Figure:
-    """Adiciona malha/grade 3D discreta atrás das traces do Modelo 3D sem poluir o gráfico."""
-    if not grid_cfg.get("enabled", True):
-        return fig
-
-    step = max(float(grid_cfg.get("step", 1.0)), 0.05)
-    x_min, x_max = sorted((float(grid_cfg["x_min"]), float(grid_cfg["x_max"])))
-    y_min, y_max = sorted((float(grid_cfg["y_min"]), float(grid_cfg["y_max"])))
-    z_min, z_max = sorted((float(grid_cfg["z_min"]), float(grid_cfg["z_max"])))
-    if x_max - x_min < 1e-6:
-        x_max = x_min + step
-    if y_max - y_min < 1e-6:
-        y_max = y_min + step
-    if z_max - z_min < 1e-6:
-        z_max = z_min + step
-
-    xs_line = _grid_ticks(x_min, x_max, step, max_count=28)
-    ys_line = _grid_ticks(y_min, y_max, step, max_count=28)
-    zs_line = _grid_ticks(z_min, z_max, step, max_count=28)
-
-    eixo_v = str(eixo_vertical or "").strip().upper().lstrip("+-")
-    lx, ly, lz = [], [], []
-    if eixo_v == "Z":
-        z_ref = 0.0 if z_min <= 0.0 <= z_max else z_min
-        for x_val in xs_line:
-            lx.extend([x_val, x_val, None])
-            ly.extend([y_min, y_max, None])
-            lz.extend([z_ref, z_ref, None])
-        for y_val in ys_line:
-            lx.extend([x_min, x_max, None])
-            ly.extend([y_val, y_val, None])
-            lz.extend([z_ref, z_ref, None])
-    else:
-        y_ref = 0.0 if y_min <= 0.0 <= y_max else y_min
-        for x_val in xs_line:
-            lx.extend([x_val, x_val, None])
-            ly.extend([y_ref, y_ref, None])
-            lz.extend([z_min, z_max, None])
-        for z_val in zs_line:
-            lx.extend([x_min, x_max, None])
-            ly.extend([y_ref, y_ref, None])
-            lz.extend([z_val, z_val, None])
-
-    # 3 eixos ortogonais de referência passando pela origem (ou canto mais próximo)
-    ox = 0.0 if x_min <= 0.0 <= x_max else x_min
-    oy = 0.0 if y_min <= 0.0 <= y_max else y_min
-    oz = 0.0 if z_min <= 0.0 <= z_max else z_min
-    lx.extend([x_min, x_max, None, ox, ox, None, ox, ox, None])
-    ly.extend([oy, oy, None, y_min, y_max, None, oy, oy, None])
-    lz.extend([oz, oz, None, oz, oz, None, z_min, z_max, None])
-
-    grid_traces: list[Any] = [
-        go.Scatter3d(
-            x=lx,
-            y=ly,
-            z=lz,
-            mode="lines",
-            line=dict(color="rgba(148, 163, 184, 0.38)", width=1.5),
-            name="Grade 3D",
-            showlegend=True,
-            hoverinfo="skip",
-        )
-    ]
-
-    if grid_cfg.get("show_points", True):
-        # Escala o passo dos pontos caso o volume exceda ~1200 pontos
-        pt_step = step
-        for mult in range(1, 20):
-            cand = step * mult
-            nx = max(1, int(math.floor((x_max - x_min) / cand)) + 1)
-            ny = max(1, int(math.floor((y_max - y_min) / cand)) + 1)
-            nz = max(1, int(math.floor((z_max - z_min) / cand)) + 1)
-            if nx * ny * nz <= 1200:
-                pt_step = cand
-                break
-        px = _grid_ticks(x_min, x_max, pt_step, max_count=16)
-        py = _grid_ticks(y_min, y_max, pt_step, max_count=16)
-        pz = _grid_ticks(z_min, z_max, pt_step, max_count=16)
-        gx, gy, gz = np.meshgrid(px, py, pz, indexing="ij")
-        grid_traces.append(
-            go.Scatter3d(
-                x=gx.ravel(),
-                y=gy.ravel(),
-                z=gz.ravel(),
-                mode="markers",
-                marker=dict(size=2.2, color="rgba(100, 116, 139, 0.28)"),
-                name="Pontos da Grade",
-                showlegend=False,
-                hoverinfo="skip",
-            )
-        )
-
-    n_grid = len(grid_traces)
-    fig.add_traces(grid_traces)
-    fig.data = tuple(fig.data[-n_grid:]) + tuple(fig.data[:-n_grid])
-
-    # Mantém proporção cúbica incluindo nós e limites configurados da grade
-    pts_bound = [[x_min, y_min, z_min], [x_max, y_max, z_max]]
-    if node_coords:
-        pts_bound.extend(p.tolist() for p in node_coords.values())
-    bounds = _cubic_bounds_3d(np.array(pts_bound, dtype=float), pad_frac=0.12)
-    fig.update_layout(
-        scene=dict(
-            xaxis=dict(range=bounds["x"]),
-            yaxis=dict(range=bounds["y"]),
-            zaxis=dict(range=bounds["z"]),
-            aspectmode="cube",
-        )
-    )
-    return fig
-
-
-def apply_2d_grid_overlay(
-    fig: go.Figure,
-    grid_cfg: dict[str, Any],
-    plane: str,
-    node_coords: dict[str, np.ndarray] | None = None,
-) -> go.Figure:
-    """Adiciona pontos discretos da grade 2D atrás das barras do modelo de Treliça 2D."""
-    if not grid_cfg.get("enabled", True):
-        return fig
-    step = max(float(grid_cfg.get("step", 1.0)), 0.05)
-    u_min, u_max = sorted((float(grid_cfg["x_min"]), float(grid_cfg["x_max"])))
-    if plane == "XY":
-        v_min, v_max = sorted((float(grid_cfg["y_min"]), float(grid_cfg["y_max"])))
-    else:
-        v_min, v_max = sorted((float(grid_cfg["z_min"]), float(grid_cfg["z_max"])))
-    if u_max - u_min < 1e-6:
-        u_max = u_min + step
-    if v_max - v_min < 1e-6:
-        v_max = v_min + step
-
-    pt_step = step
-    for mult in range(1, 20):
-        cand = step * mult
-        nu = max(1, int(math.floor((u_max - u_min) / cand)) + 1)
-        nv = max(1, int(math.floor((v_max - v_min) / cand)) + 1)
-        if nu * nv <= 900:
-            pt_step = cand
-            break
-
-    pu = _grid_ticks(u_min, u_max, pt_step, max_count=30)
-    pv = _grid_ticks(v_min, v_max, pt_step, max_count=30)
-    gu, gv = np.meshgrid(pu, pv, indexing="ij")
-    grid_trace = go.Scatter(
-        x=gu.ravel(),
-        y=gv.ravel(),
-        mode="markers",
-        marker=dict(size=3.5, color="rgba(148, 163, 184, 0.45)"),
-        name="Grade 2D",
-        showlegend=True,
-        hoverinfo="skip",
-    )
-    fig.add_trace(grid_trace)
-    fig.data = (fig.data[-1],) + tuple(fig.data[:-1])
-    fig.update_xaxes(dtick=step if (u_max - u_min) / step <= 25 else None)
-    fig.update_yaxes(dtick=step if (v_max - v_min) / step <= 25 else None)
-    return fig
-
-
-def _snap_val(val: float, step: float, enabled: bool) -> float:
-    if not enabled or step <= 0:
-        return float(val)
-    return round(round(float(val) / step) * step, 8)
-
-
-def _suggest_next_node_id(existing_ids: list[str]) -> str:
-    used = {s.strip() for s in existing_ids if s.strip()}
-    single_letters = [ord(s) for s in used if len(s) == 1 and "A" <= s <= "Z"]
-    start_code = (max(single_letters) + 1) if single_letters else ord("A")
-    for code in range(start_code, ord("Z") + 1):
-        cand = chr(code)
-        if cand not in used:
-            return cand
-    for code in range(ord("A"), ord("Z") + 1):
-        cand = chr(code)
-        if cand not in used:
-            return cand
-    idx = 1
-    while f"N{idx}" in used:
-        idx += 1
-    return f"N{idx}"
-
-
-def _suggest_bar_id(ni: str, nj: str, existing_ids: list[str]) -> str:
-    used = {s.strip() for s in existing_ids if s.strip()}
-    base = f"{ni}{nj}"
-    if base not in used:
-        return base
-    k = 2
-    while f"{base}_{k}" in used:
-        k += 1
-    return f"{base}_{k}"
-
-
-def _sync_meta_from_widgets(ver: int) -> None:
-    """Preserva metadados da sidebar antes de incrementar editor_version em callbacks."""
-    base_meta = dict(st.session_state.get("base_meta", {}))
-    mapping = {
-        "titulo": f"meta_titulo_{ver}",
-        "nome": f"meta_nome_{ver}",
-        "tipo": f"meta_tipo_{ver}",
-        "eixo_vertical": f"meta_eixo_{ver}",
-        "forca_unit": f"meta_uf_{ver}",
-        "comp_unit": f"meta_ul_{ver}",
-    }
-    for m_key, w_key in mapping.items():
-        if w_key in st.session_state:
-            base_meta[m_key] = st.session_state[w_key]
-    st.session_state["base_meta"] = base_meta
-
-
-def _commit_mutation(
-    new_dfs: dict[str, pd.DataFrame],
-    feedback_kind: str = "success",
-    feedback_msg: str | None = None,
-) -> int:
-    """Sincroniza base_dfs, incrementa editor_version e limpa caches de widgets antigos."""
-    ver = int(st.session_state.get("editor_version", 0))
-    _sync_meta_from_widgets(ver)
-
-    schemas = {
-        "nos": NOS_SCHEMA,
-        "barras": BARRAS_SCHEMA,
-        "apoios": APOIOS_SCHEMA,
-        "cnod": CNOD_SCHEMA,
-        "cdist": CDIST_SCHEMA,
-        "cconc": CCONC_SCHEMA,
-    }
-    typed = {k: _typed_df(new_dfs[k].to_dict(orient="records"), sch) for k, sch in schemas.items()}
-    st.session_state["base_dfs"] = typed
-    st.session_state["live_dfs"] = {k: df.copy() for k, df in typed.items()}
-    new_ver = ver + 1
-    st.session_state["editor_version"] = new_ver
-    if feedback_msg:
-        st.session_state["quick_feedback"] = (feedback_kind, feedback_msg)
-    return new_ver
-
-
-def _cb_autofit_grid() -> None:
-    dfs = st.session_state.get("live_dfs") or st.session_state["base_dfs"]
-    step = float(st.session_state.get("grid_step_num", 1.0))
-    bounds = compute_auto_grid_bounds(dfs["nos"], step)
-    cfg = dict(st.session_state.get("grid_cfg", {}))
-    cfg.update(bounds)
-    cfg["step"] = step
-    st.session_state["grid_cfg"] = cfg
-    st.session_state["grid_ver"] = int(st.session_state.get("grid_ver", 0)) + 1
-
-
-def _upsert_node_in_df(df_nos: pd.DataFrame, nid: str, x: float, y: float, z: float) -> tuple[pd.DataFrame, bool]:
-    """Insere ou atualiza nó por ID e retorna (novo_df, foi_atualizado)."""
-    rows = [r for r in df_nos.to_dict(orient="records") if _clean_str(r.get("id"))]
-    updated = False
-    for r in rows:
-        if _clean_str(r.get("id")) == nid:
-            r["x"] = float(x)
-            r["y"] = float(y)
-            r["z"] = float(z)
-            updated = True
-            break
-    if not updated:
-        rows.append({"id": nid, "x": float(x), "y": float(y), "z": float(z)})
-    return _typed_df(rows, NOS_SCHEMA), updated
-
-
-def _cb_quick_add_node() -> None:
-    ver = int(st.session_state.get("editor_version", 0))
-    _sync_meta_from_widgets(ver)
-    dfs = {k: df.copy() for k, df in (st.session_state.get("live_dfs") or st.session_state["base_dfs"]).items()}
-
-    nid = _clean_str(st.session_state.get(f"qnode_id_{ver}"))
-    if not nid:
-        st.session_state["quick_feedback"] = ("error", "Informe o ID do nó antes de adicionar.")
-        return
-
-    step = float(st.session_state.get("grid_step_num", 1.0))
-    snap = bool(st.session_state.get("qnode_snap", True))
-    x = _snap_val(float(st.session_state.get(f"qnode_x_{ver}", 0.0)), step, snap)
-    y = _snap_val(float(st.session_state.get(f"qnode_y_{ver}", 0.0)), step, snap)
-    z = _snap_val(float(st.session_state.get(f"qnode_z_{ver}", 0.0)), step, snap)
-
-    meta = st.session_state["base_meta"]
-    if meta.get("tipo") == "trelica_2d":
-        eixo_v = str(meta.get("eixo_vertical") or "").strip().upper().lstrip("+-")
-        plane = "XZ" if eixo_v == "Z" else "XY"
-        rows_exist = [r for r in dfs["nos"].to_dict(orient="records") if _clean_str(r.get("id"))]
-        if plane == "XY":
-            z = float(_safe_float(rows_exist[0].get("z"), 0.0) or 0.0) if rows_exist else 0.0
-        else:
-            y = float(_safe_float(rows_exist[0].get("y"), 0.0) or 0.0) if rows_exist else 0.0
-
-    dfs["nos"], was_upd = _upsert_node_in_df(dfs["nos"], nid, x, y, z)
-    action = "atualizado" if was_upd else "adicionado"
-    _commit_mutation(dfs, "success", f"Nó `{nid}` {action} em ({x:g}, {y:g}, {z:g}).")
-
-
-def _cb_quick_add_bar() -> None:
-    ver = int(st.session_state.get("editor_version", 0))
-    _sync_meta_from_widgets(ver)
-    dfs = {k: df.copy() for k, df in (st.session_state.get("live_dfs") or st.session_state["base_dfs"]).items()}
-    meta = st.session_state["base_meta"]
-    is_truss = meta.get("tipo") == "trelica_2d"
-    eixo_v = str(meta.get("eixo_vertical") or "").strip().upper().lstrip("+-")
-    plane = "XZ" if eixo_v == "Z" else "XY"
-
-    nos_rows = [r for r in dfs["nos"].to_dict(orient="records") if _clean_str(r.get("id"))]
-    node_coords_map = {
-        _clean_str(r["id"]): (
-            float(_safe_float(r.get("x"), 0.0) or 0.0),
-            float(_safe_float(r.get("y"), 0.0) or 0.0),
-            float(_safe_float(r.get("z"), 0.0) or 0.0),
-        )
-        for r in nos_rows
-    }
-    step = float(st.session_state.get("grid_step_num", 1.0))
-    snap = bool(st.session_state.get("qbar_snap", True))
-
-    def _resolve_end(suffix: str, sel_val: str, other_reserved: set[str]) -> tuple[str, tuple[float, float, float]]:
-        if sel_val != NEW_NODE_OPT and sel_val in node_coords_map:
-            return sel_val, node_coords_map[sel_val]
-
-        x_v = _snap_val(float(st.session_state.get(f"qbar_x{suffix}_{ver}", 0.0)), step, snap)
-        y_v = _snap_val(float(st.session_state.get(f"qbar_y{suffix}_{ver}", 0.0)), step, snap)
-        z_v = _snap_val(float(st.session_state.get(f"qbar_z{suffix}_{ver}", 0.0)), step, snap)
-        if is_truss:
-            if plane == "XY":
-                z_v = node_coords_map[next(iter(node_coords_map))][2] if node_coords_map else 0.0
-            else:
-                y_v = node_coords_map[next(iter(node_coords_map))][1] if node_coords_map else 0.0
-
-        raw_id = _clean_str(st.session_state.get(f"qbar_new_id_{suffix}_{ver}"))
-        if not raw_id:
-            raw_id = _suggest_next_node_id(list(node_coords_map.keys()) + list(other_reserved))
-        return raw_id, (x_v, y_v, z_v)
-
-    sel_i = str(st.session_state.get(f"qbar_sel_i_{ver}", NEW_NODE_OPT))
-    sel_j = str(st.session_state.get(f"qbar_sel_j_{ver}", NEW_NODE_OPT))
-
-    ni, pi = _resolve_end("i", sel_i, set())
-    nj, pj = _resolve_end("j", sel_j, {ni})
-
-    if ni == nj:
-        st.session_state["quick_feedback"] = ("error", f"Nó inicial e final são iguais ('{ni}'). Escolha nós distintos.")
-        return
-    dist = math.sqrt(sum((pj[k] - pi[k]) ** 2 for k in range(3)))
-    if dist < 1e-9:
-        st.session_state["quick_feedback"] = ("error", f"Comprimento nulo entre '{ni}' e '{nj}'. Informe coordenadas diferentes.")
-        return
-
-    if sel_i == NEW_NODE_OPT or ni not in node_coords_map:
-        dfs["nos"], _ = _upsert_node_in_df(dfs["nos"], ni, *pi)
-    if sel_j == NEW_NODE_OPT or nj not in node_coords_map:
-        dfs["nos"], _ = _upsert_node_in_df(dfs["nos"], nj, *pj)
-
-    bar_rows = [r for r in dfs["barras"].to_dict(orient="records") if _clean_str(r.get("id"))]
-    existing_bar_ids = [_clean_str(r.get("id")) for r in bar_rows]
-    bid = _clean_str(st.session_state.get(f"qbar_id_{ver}")) or _suggest_bar_id(ni, nj, existing_bar_ids)
-
-    def_E = float(_safe_float(bar_rows[0].get("E"), 1_000_000.0) or 1_000_000.0) if bar_rows else 1_000_000.0
-    def_G = float(_safe_float(bar_rows[0].get("G"), 500_000.0) or 500_000.0) if bar_rows else 500_000.0
-    def_A = float(_safe_float(bar_rows[0].get("A"), 1.0) or 1.0) if bar_rows else 1.0
-    def_Iy = float(_safe_float(bar_rows[0].get("Iy"), 1.0) or 1.0) if bar_rows else 1.0
-    def_Iz = float(_safe_float(bar_rows[0].get("Iz"), 1.0) or 1.0) if bar_rows else 1.0
-    def_J = float(_safe_float(bar_rows[0].get("J"), 1.0) or 1.0) if bar_rows else 1.0
-
-    new_bar_row = {
-        "id": bid,
-        "no_i": ni,
-        "no_j": nj,
-        "eixo_y_local": "" if is_truss else _clean_str(st.session_state.get(f"qbar_opt_y_{ver}", "")),
-        "eixo_z_local": "" if is_truss else _clean_str(st.session_state.get(f"qbar_opt_z_{ver}", "")),
-        "rotacao_x_graus": np.nan if is_truss else _safe_float(st.session_state.get(f"qbar_opt_rot_{ver}"), None),
-        "E": float(_safe_float(st.session_state.get(f"qbar_opt_E_{ver}"), def_E) or def_E),
-        "G": float(_safe_float(st.session_state.get(f"qbar_opt_G_{ver}"), def_G) or def_G),
-        "A": float(_safe_float(st.session_state.get(f"qbar_opt_A_{ver}"), def_A) or def_A),
-        "Iy": float(_safe_float(st.session_state.get(f"qbar_opt_Iy_{ver}"), def_Iy) or def_Iy),
-        "Iz": float(_safe_float(st.session_state.get(f"qbar_opt_Iz_{ver}"), def_Iz) or def_Iz),
-        "J": float(_safe_float(st.session_state.get(f"qbar_opt_J_{ver}"), def_J) or def_J),
-        "Rxi": False,
-        "Ryi": False if is_truss else bool(st.session_state.get(f"qbar_opt_Ryi_{ver}", False)),
-        "Rzi": False if is_truss else bool(st.session_state.get(f"qbar_opt_Rzi_{ver}", False)),
-        "Rxj": False,
-        "Ryj": False if is_truss else bool(st.session_state.get(f"qbar_opt_Ryj_{ver}", False)),
-        "Rzj": False if is_truss else bool(st.session_state.get(f"qbar_opt_Rzj_{ver}", False)),
-        "lib_trans": "",
-    }
-    replaced = False
-    for idx, r in enumerate(bar_rows):
-        if _clean_str(r.get("id")) == bid:
-            bar_rows[idx] = new_bar_row
-            replaced = True
-            break
-    if not replaced:
-        bar_rows.append(new_bar_row)
-    dfs["barras"] = _typed_df(bar_rows, BARRAS_SCHEMA)
-
-    new_ver = _commit_mutation(dfs, "success", f"Barra `{bid}` ({ni} → {nj}, L = {dist:.4g}) adicionada.")
-
-    if bool(st.session_state.get("qbar_chain", True)):
-        st.session_state["chain_start_node"] = nj
-        st.session_state["chain_prefer_new_j"] = True
-        st.session_state["chain_default_j"] = (float(pj[0]), float(pj[1]), float(pj[2]))
-    else:
-        st.session_state["chain_start_node"] = None
-        st.session_state["chain_prefer_new_j"] = False
-        st.session_state["chain_default_j"] = None
-
-
-def _cb_apply_exact_node() -> None:
-    ver = int(st.session_state.get("editor_version", 0))
-    _sync_meta_from_widgets(ver)
-    dfs = {k: df.copy() for k, df in (st.session_state.get("live_dfs") or st.session_state["base_dfs"]).items()}
-    sel_node = _clean_str(st.session_state.get(f"exact_sel_{ver}"))
-    if not sel_node:
-        return
-    x = float(st.session_state.get(f"exact_x_{sel_node}_{ver}", 0.0))
-    y = float(st.session_state.get(f"exact_y_{sel_node}_{ver}", 0.0))
-    z = float(st.session_state.get(f"exact_z_{sel_node}_{ver}", 0.0))
-    dfs["nos"], _ = _upsert_node_in_df(dfs["nos"], sel_node, x, y, z)
-    _commit_mutation(dfs, "success", f"Coordenada exata do nó `{sel_node}` atualizada para ({x:.6g}, {y:.6g}, {z:.6g}).")
-
-
 def load_into_session(data: dict[str, Any]) -> None:
     """Atualiza os DataFrames base no session_state e incrementa editor_version."""
     meta, dfs = dict_to_tables(data)
     st.session_state["base_meta"] = meta
     st.session_state["base_dfs"] = dfs
-    st.session_state["live_dfs"] = {k: df.copy() for k, df in dfs.items()}
     st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
-    st.session_state["chain_start_node"] = None
-    st.session_state["chain_prefer_new_j"] = False
-    st.session_state["chain_default_j"] = None
-    st.session_state.pop("quick_feedback", None)
-
-    step = float(st.session_state.get("grid_cfg", {}).get("step", 1.0))
-    bounds = compute_auto_grid_bounds(dfs["nos"], step)
-    st.session_state["grid_cfg"] = {
-        "enabled": bool(st.session_state.get("grid_cfg", {}).get("enabled", True)),
-        "step": step,
-        "show_points": bool(st.session_state.get("grid_cfg", {}).get("show_points", True)),
-        **bounds,
-    }
-    st.session_state["grid_ver"] = st.session_state.get("grid_ver", 0) + 1
 
 
 def init_session_state() -> tuple[list[Path], Path | None]:
     examples, latest_q = discover_examples()
     if "editor_version" not in st.session_state:
         st.session_state["editor_version"] = 0
-        st.session_state["grid_ver"] = 0
         st.session_state["last_upload_token"] = None
-        st.session_state["chain_start_node"] = None
-        st.session_state["chain_prefer_new_j"] = False
         initial_path = latest_q or (examples[0] if examples else None)
         if initial_path is not None:
             initial_data = parse_input_json(initial_path)
@@ -1487,14 +935,6 @@ def init_session_state() -> tuple[list[Path], Path | None]:
         meta, dfs = dict_to_tables(initial_data)
         st.session_state["base_meta"] = meta
         st.session_state["base_dfs"] = dfs
-        st.session_state["live_dfs"] = {k: df.copy() for k, df in dfs.items()}
-        bounds = compute_auto_grid_bounds(dfs["nos"], 1.0)
-        st.session_state["grid_cfg"] = {
-            "enabled": True,
-            "step": 1.0,
-            "show_points": True,
-            **bounds,
-        }
     return examples, latest_q
 
 
@@ -1661,263 +1101,12 @@ def main() -> None:
         }
 
         st.divider()
-        st.subheader("🌐 Malha / Grade 3D")
-        gver = int(st.session_state.get("grid_ver", 0))
-        grid_cfg = st.session_state["grid_cfg"]
-        grid_enabled = st.checkbox(
-            "Exibir grade de referência",
-            value=bool(grid_cfg.get("enabled", True)),
-            key="grid_enabled_chk",
-        )
-        grid_step = st.number_input(
-            f"Passo / espaçamento ({comp_in})",
-            min_value=0.05,
-            value=float(grid_cfg.get("step", 1.0)),
-            step=0.5,
-            format="%.4g",
-            key="grid_step_num",
-        )
-        grid_show_pts = st.checkbox(
-            "Mostrar pontos discretos da malha 3D",
-            value=bool(grid_cfg.get("show_points", True)),
-            key="grid_pts_chk",
-        )
-        gx1, gx2 = st.columns(2)
-        with gx1:
-            g_xmin = st.number_input("X mín", value=float(grid_cfg["x_min"]), step=float(grid_step), format="%.4g", key=f"grid_xmin_{gver}")
-        with gx2:
-            g_xmax = st.number_input("X máx", value=float(grid_cfg["x_max"]), step=float(grid_step), format="%.4g", key=f"grid_xmax_{gver}")
-        gy1, gy2 = st.columns(2)
-        with gy1:
-            g_ymin = st.number_input("Y mín", value=float(grid_cfg["y_min"]), step=float(grid_step), format="%.4g", key=f"grid_ymin_{gver}")
-        with gy2:
-            g_ymax = st.number_input("Y máx", value=float(grid_cfg["y_max"]), step=float(grid_step), format="%.4g", key=f"grid_ymax_{gver}")
-        gz1, gz2 = st.columns(2)
-        with gz1:
-            g_zmin = st.number_input("Z mín", value=float(grid_cfg["z_min"]), step=float(grid_step), format="%.4g", key=f"grid_zmin_{gver}")
-        with gz2:
-            g_zmax = st.number_input("Z máx", value=float(grid_cfg["z_max"]), step=float(grid_step), format="%.4g", key=f"grid_zmax_{gver}")
-
-        st.button(
-            "🎯 Centralizar / adequar grade aos nós",
-            key="btn_autofit_grid",
-            on_click=_cb_autofit_grid,
-            **_stretch_kw(st.button),
-        )
-        live_grid_cfg = {
-            "enabled": bool(grid_enabled),
-            "step": float(grid_step),
-            "show_points": bool(grid_show_pts),
-            "x_min": float(g_xmin),
-            "x_max": float(g_xmax),
-            "y_min": float(g_ymin),
-            "y_max": float(g_ymax),
-            "z_min": float(g_zmin),
-            "z_max": float(g_zmax),
-        }
-        st.session_state["grid_cfg"] = live_grid_cfg
-
-        st.divider()
         st.caption(f"Modelo base atual: `{st.session_state.get('active_source_label', '-')}`")
 
     # =========================================================================
-    # MODO RÁPIDO: DESENHAR NA GRADE (PONTUAR NÓS E CONECTAR BARRAS)
+    # EDITOR INTERATIVO DA ESTRUTURA (NÓS, BARRAS, APOIOS E CARGAS)
     # =========================================================================
-    curr_dfs = st.session_state.get("live_dfs") or base_dfs
-    curr_nos_rows = [r for r in curr_dfs["nos"].to_dict(orient="records") if _clean_str(r.get("id"))]
-    curr_node_ids = [_clean_str(r["id"]) for r in curr_nos_rows]
-    curr_node_map = {
-        _clean_str(r["id"]): (
-            float(_safe_float(r.get("x"), 0.0) or 0.0),
-            float(_safe_float(r.get("y"), 0.0) or 0.0),
-            float(_safe_float(r.get("z"), 0.0) or 0.0),
-        )
-        for r in curr_nos_rows
-    }
-    curr_bar_rows = [r for r in curr_dfs["barras"].to_dict(orient="records") if _clean_str(r.get("id"))]
-
-    with st.expander("🧭 Desenhar na Grade (Modo Rápido — Pontuar Nós e Conectar Barras)", expanded=True):
-        fb = st.session_state.pop("quick_feedback", None)
-        if fb is not None:
-            fb_kind, fb_msg = fb
-            if fb_kind == "success":
-                st.success(fb_msg)
-            else:
-                st.error(fb_msg)
-
-        col_qnode, col_qbar = st.columns([1.0, 1.45])
-
-        with col_qnode:
-            st.markdown("**📍 Pontuar Nó**")
-            st.text_input(
-                "ID do nó",
-                value=_suggest_next_node_id(curr_node_ids),
-                help="Se o ID já existir, atualiza suas coordenadas; se for novo, adiciona à tabela.",
-                key=f"qnode_id_{ver}",
-            )
-            qn1, qn2, qn3 = st.columns(3)
-            with qn1:
-                st.number_input(f"X ({comp_in})", value=0.0, step=float(grid_step), format="%.4f", key=f"qnode_x_{ver}")
-            with qn2:
-                const_y = curr_node_map[curr_node_ids[0]][1] if (is_truss_mode and active_plane == "XZ" and curr_node_ids) else 0.0
-                st.number_input(
-                    f"Y ({comp_in})",
-                    value=const_y,
-                    step=float(grid_step),
-                    format="%.4f",
-                    disabled=(is_truss_mode and active_plane == "XZ"),
-                    key=f"qnode_y_{ver}",
-                )
-            with qn3:
-                const_z = curr_node_map[curr_node_ids[0]][2] if (is_truss_mode and active_plane == "XY" and curr_node_ids) else 0.0
-                st.number_input(
-                    f"Z ({comp_in})",
-                    value=const_z,
-                    step=float(grid_step),
-                    format="%.4f",
-                    disabled=(is_truss_mode and active_plane == "XY"),
-                    key=f"qnode_z_{ver}",
-                )
-            st.checkbox(
-                f"🧲 Ajustar ao passo da grade ({grid_step:g} {comp_in})",
-                value=True,
-                key="qnode_snap",
-            )
-            st.button(
-                "➕ Adicionar / Atualizar Nó",
-                key="btn_quick_add_node",
-                on_click=_cb_quick_add_node,
-                **_stretch_kw(st.button),
-            )
-
-        with col_qbar:
-            st.markdown("**📏 Desenhar Barra**")
-            oc1, oc2 = st.columns(2)
-            with oc1:
-                st.checkbox(
-                    "🔗 Encadear sequência (nó final vira próximo inicial)",
-                    value=True,
-                    key="qbar_chain",
-                )
-            with oc2:
-                st.checkbox(
-                    "🧲 Ajustar novos nós ao passo da grade",
-                    value=True,
-                    key="qbar_snap",
-                )
-
-            opts_nodes = curr_node_ids + [NEW_NODE_OPT]
-            chain_start = st.session_state.get("chain_start_node")
-            if chain_start in curr_node_ids:
-                idx_i = opts_nodes.index(chain_start)
-            else:
-                idx_i = 0
-
-            prefer_new_j = bool(st.session_state.get("chain_prefer_new_j", False))
-            if prefer_new_j or len(curr_node_ids) < 2:
-                idx_j = len(opts_nodes) - 1
-            else:
-                idx_j = len(curr_node_ids) - 1
-                if idx_j == idx_i and len(curr_node_ids) >= 2:
-                    idx_j = 0
-
-            c_bi, c_bj = st.columns(2)
-            with c_bi:
-                sel_i = st.selectbox("Nó inicial (i)", options=opts_nodes, index=idx_i, key=f"qbar_sel_i_{ver}")
-                if sel_i == NEW_NODE_OPT:
-                    sug_i = _suggest_next_node_id(curr_node_ids)
-                    st.text_input("ID do novo nó i", value=sug_i, key=f"qbar_new_id_i_{ver}")
-                    bi1, bi2, bi3 = st.columns(3)
-                    with bi1:
-                        st.number_input("Xi", value=0.0, step=float(grid_step), format="%.4f", key=f"qbar_xi_{ver}")
-                    with bi2:
-                        st.number_input("Yi", value=0.0, step=float(grid_step), format="%.4f", disabled=(is_truss_mode and active_plane == "XZ"), key=f"qbar_yi_{ver}")
-                    with bi3:
-                        st.number_input("Zi", value=0.0, step=float(grid_step), format="%.4f", disabled=(is_truss_mode and active_plane == "XY"), key=f"qbar_zi_{ver}")
-                else:
-                    px, py, pz = curr_node_map[sel_i]
-                    st.caption(f"Nó `{sel_i}`: ({px:g}, {py:g}, {pz:g}) {comp_in}")
-
-            with c_bj:
-                sel_j = st.selectbox("Nó final (j)", options=opts_nodes, index=idx_j, key=f"qbar_sel_j_{ver}")
-                if sel_j == NEW_NODE_OPT:
-                    extra_used = curr_node_ids + ([_suggest_next_node_id(curr_node_ids)] if sel_i == NEW_NODE_OPT else [])
-                    sug_j = _suggest_next_node_id(extra_used)
-                    st.text_input("ID do novo nó j", value=sug_j, key=f"qbar_new_id_j_{ver}")
-                    def_j = st.session_state.get("chain_default_j")
-                    def_xj = float(def_j[0]) if def_j else float(grid_step)
-                    def_yj = float(def_j[1]) if def_j else 0.0
-                    def_zj = float(def_j[2]) if def_j else 0.0
-                    bj1, bj2, bj3 = st.columns(3)
-                    with bj1:
-                        st.number_input("Xj", value=def_xj, step=float(grid_step), format="%.4f", key=f"qbar_xj_{ver}")
-                    with bj2:
-                        st.number_input("Yj", value=def_yj, step=float(grid_step), format="%.4f", disabled=(is_truss_mode and active_plane == "XZ"), key=f"qbar_yj_{ver}")
-                    with bj3:
-                        st.number_input("Zj", value=def_zj, step=float(grid_step), format="%.4f", disabled=(is_truss_mode and active_plane == "XY"), key=f"qbar_zj_{ver}")
-                else:
-                    px, py, pz = curr_node_map[sel_j]
-                    st.caption(f"Nó `{sel_j}`: ({px:g}, {py:g}, {pz:g}) {comp_in}")
-
-            st.text_input(
-                "ID da barra (deixe vazio para gerar automaticamente)",
-                value="",
-                placeholder="Ex.: AB",
-                key=f"qbar_id_{ver}",
-            )
-
-            def_E = float(_safe_float(curr_bar_rows[0].get("E"), 1_000_000.0) or 1_000_000.0) if curr_bar_rows else 1_000_000.0
-            def_G = float(_safe_float(curr_bar_rows[0].get("G"), 500_000.0) or 500_000.0) if curr_bar_rows else 500_000.0
-            def_A = float(_safe_float(curr_bar_rows[0].get("A"), 1.0) or 1.0) if curr_bar_rows else 1.0
-            def_Iy = float(_safe_float(curr_bar_rows[0].get("Iy"), 1.0) or 1.0) if curr_bar_rows else 1.0
-            def_Iz = float(_safe_float(curr_bar_rows[0].get("Iz"), 1.0) or 1.0) if curr_bar_rows else 1.0
-            def_J = float(_safe_float(curr_bar_rows[0].get("J"), 1.0) or 1.0) if curr_bar_rows else 1.0
-
-            with st.expander("⚙️ Opções da nova barra (propriedades / eixos / rótulas)", expanded=False):
-                op1, op2 = st.columns(2)
-                with op1:
-                    st.number_input("E", value=def_E, format="%.4g", key=f"qbar_opt_E_{ver}")
-                with op2:
-                    st.number_input("A", value=def_A, format="%.4g", key=f"qbar_opt_A_{ver}")
-                if not is_truss_mode:
-                    op3, op4, op5, op6 = st.columns(4)
-                    with op3:
-                        st.number_input("G", value=def_G, format="%.4g", key=f"qbar_opt_G_{ver}")
-                    with op4:
-                        st.number_input("Iy", value=def_Iy, format="%.4g", key=f"qbar_opt_Iy_{ver}")
-                    with op5:
-                        st.number_input("Iz", value=def_Iz, format="%.4g", key=f"qbar_opt_Iz_{ver}")
-                    with op6:
-                        st.number_input("J", value=def_J, format="%.4g", key=f"qbar_opt_J_{ver}")
-                    ax1, ax2, ax3 = st.columns(3)
-                    with ax1:
-                        st.text_input("y local (opcional)", value="", placeholder="Ex.: +Z ou 0,1,0", key=f"qbar_opt_y_{ver}")
-                    with ax2:
-                        st.text_input("z local (opcional)", value="", placeholder="Ex.: +Y", key=f"qbar_opt_z_{ver}")
-                    with ax3:
-                        st.text_input("Rot. x (°) (opcional)", value="", placeholder="Vazio = auto", key=f"qbar_opt_rot_{ver}")
-                    rc1, rc2, rc3, rc4 = st.columns(4)
-                    with rc1:
-                        st.checkbox("Ryi", value=False, key=f"qbar_opt_Ryi_{ver}")
-                    with rc2:
-                        st.checkbox("Rzi", value=False, key=f"qbar_opt_Rzi_{ver}")
-                    with rc3:
-                        st.checkbox("Ryj", value=False, key=f"qbar_opt_Ryj_{ver}")
-                    with rc4:
-                        st.checkbox("Rzj", value=False, key=f"qbar_opt_Rzj_{ver}")
-
-            st.button(
-                "➕ Adicionar Barra",
-                type="primary",
-                key="btn_quick_add_bar",
-                on_click=_cb_quick_add_bar,
-                **_stretch_kw(st.button),
-            )
-
-    # =========================================================================
-    # MODO PRECISO: EDITOR INTERATIVO DA ESTRUTURA (NÓS, BARRAS, APOIOS E CARGAS)
-    # =========================================================================
-    with st.expander("✏️ Editor Preciso da Estrutura (Coordenadas Exatas & Tabelas)", expanded=True):
+    with st.expander("✏️ Editor Interativo da Estrutura (Nós, Barras, Apoios e Cargas)", expanded=True):
         st.info(
             "💡 **Edição direta nas tabelas:** clique em qualquer célula para alterar valores, use a linha **`+`** "
             "no fim da tabela para **adicionar linhas** ou selecione à esquerda e pressione **Delete** (ícone de lixeira) "
@@ -1935,33 +1124,6 @@ def main() -> None:
                 )
             else:
                 st.caption("Adicione, edite ou remova nós com suas coordenadas globais (X, Y, Z).")
-
-            if curr_node_ids:
-                with st.container(border=True):
-                    st.markdown("**🎯 Ajuste Fino de Coordenada Exata por Nó (sem arredondar para a grade)**")
-                    ex_c0, ex_c1, ex_c2, ex_c3, ex_c4 = st.columns([1.1, 1.0, 1.0, 1.0, 1.1])
-                    with ex_c0:
-                        sel_exact = st.selectbox(
-                            "Nó para ajuste exato",
-                            options=curr_node_ids,
-                            key=f"exact_sel_{ver}",
-                        )
-                    ex_x, ex_y, ex_z = curr_node_map[sel_exact]
-                    with ex_c1:
-                        st.number_input(f"X exato ({comp_in})", value=float(ex_x), step=0.01, format="%.6g", key=f"exact_x_{sel_exact}_{ver}")
-                    with ex_c2:
-                        st.number_input(f"Y exato ({comp_in})", value=float(ex_y), step=0.01, format="%.6g", key=f"exact_y_{sel_exact}_{ver}")
-                    with ex_c3:
-                        st.number_input(f"Z exato ({comp_in})", value=float(ex_z), step=0.01, format="%.6g", key=f"exact_z_{sel_exact}_{ver}")
-                    with ex_c4:
-                        st.write("")
-                        st.button(
-                            "🎯 Aplicar coordenada exata",
-                            key="btn_apply_exact_node",
-                            on_click=_cb_apply_exact_node,
-                            **_stretch_kw(st.button),
-                        )
-
             edited_nos = st.data_editor(
                 base_dfs["nos"],
                 num_rows="dynamic",
@@ -2123,15 +1285,6 @@ def main() -> None:
                     **_stretch_kw(st.data_editor),
                 )
 
-    st.session_state["live_dfs"] = {
-        "nos": edited_nos.copy(),
-        "barras": edited_barras.copy(),
-        "apoios": edited_apoios.copy(),
-        "cnod": edited_cnod.copy(),
-        "cdist": edited_cdist.copy(),
-        "cconc": edited_cconc.copy(),
-    }
-
     # =========================================================================
     # MONTAGEM DO JSON ATUAL, DOWNLOAD E VALIDAÇÃO
     # =========================================================================
@@ -2173,22 +1326,15 @@ def main() -> None:
         )
         st.code(json_str, language="json")
 
-    truss_mode = is_truss_2d(current_data)
     val_errors = validate_structure_data(current_data)
     if val_errors:
         st.error("Corrija os seguintes problemas na entrada antes de calcular:\n\n- " + "\n- ".join(val_errors))
-        render_preview_figure(
-            current_data,
-            live_grid_cfg,
-            truss_mode,
-            chart_key="preview_partial",
-            header_text="1. Pré-visualização Geométrica na Grade (Complete nós/barras/apoios acima)",
-        )
         return
 
     # =========================================================================
     # EXECUÇÃO DO SOLVER (REAPROVEITANDO INTEGRALMENTE solver.py)
     # =========================================================================
+    truss_mode = is_truss_2d(current_data)
     try:
         model, node_coords, rotations_used, axis_sources = build_and_solve_model(current_data)
         results_map: dict[str, MemberResults] = {
@@ -2206,26 +1352,24 @@ def main() -> None:
                 "Verifique se os apoios no plano impedem translações e rotações de corpo rígido (mínimo 3 restrições não concorrentes/paralelas) "
                 "e se a malha triangular é cinematicamente estável."
             )
-            render_preview_figure(
-                current_data,
-                live_grid_cfg,
-                True,
-                chart_key="preview_truss_2d",
-                header_text="1. Pré-visualização Geométrica da Treliça 2D (Corrija apoios/barras acima)",
-            )
+            preview = build_geometric_preview_data(current_data)
+            if preview is not None:
+                p_coords, p_results = preview
+                st.subheader("1. Pré-visualização Geométrica da Treliça 2D (Corrija apoios/barras acima)")
+                fig_preview = build_truss_model_figure(current_data, p_coords, p_results)
+                st.plotly_chart(fig_preview, key="preview_truss_2d", **_stretch_kw(st.plotly_chart))
         else:
             st.error(
                 f"Não foi possível resolver o sistema estrutural ({type(exc).__name__}: {exc}).\n\n"
                 "Verifique se a estrutura não é hipostática (apoios insuficientes), se não há barra com "
-                "giro axial livre (`Rxi` e `Rxj` simultaneamente marcados), se não há nó solto ou se os eixos locais formam um triedro dextrógiro."
+                "giro axial livre (`Rxi` e `Rxj` simultaneamente marcados) ou se os eixos locais formam um triedro dextrógiro."
             )
-            render_preview_figure(
-                current_data,
-                live_grid_cfg,
-                False,
-                chart_key="preview_3d",
-                header_text="1. Pré-visualização Geométrica do Modelo 3D na Grade (Corrija apoios/barras acima)",
-            )
+            preview = build_geometric_preview_data(current_data)
+            if preview is not None:
+                p_coords, p_results = preview
+                st.subheader("1. Pré-visualização Geométrica do Modelo 3D (Corrija apoios/eixos acima)")
+                fig_preview = build_structure_3d_figure(None, current_data, p_coords, p_results)  # type: ignore[arg-type]
+                st.plotly_chart(fig_preview, key="preview_3d", **_stretch_kw(st.plotly_chart))
         return
 
     uF = current_data["unidades"].get("forca", "kN")
@@ -2242,7 +1386,6 @@ def main() -> None:
         st.header(f"1. Modelo da Treliça 2D (Plano {plane})")
         st.info("Confira nós, sentido `i → j` das barras, apoios no plano e cargas nodais aplicadas.")
         fig_truss_model = build_truss_model_figure(current_data, node_coords, results_map)
-        fig_truss_model = apply_2d_grid_overlay(fig_truss_model, live_grid_cfg, plane, node_coords)
         st.plotly_chart(fig_truss_model, key="truss_model_2d", **_stretch_kw(st.plotly_chart))
 
         with st.expander("🧭 Resumo Geométrico das Barras (i → j)", expanded=False):
@@ -2332,7 +1475,6 @@ def main() -> None:
         "**x (vermelho)**, **y (verde)** e **z (azul)** com `x × y = z`."
     )
     fig_model = build_structure_3d_figure(model, current_data, node_coords, results_map)
-    fig_model = apply_3d_grid_overlay(fig_model, live_grid_cfg, current_data.get("eixo_vertical"), node_coords)
     st.plotly_chart(fig_model, key="model_3d", **_stretch_kw(st.plotly_chart))
 
     with st.expander("🧭 Tabela de Eixos Locais e Comprimentos das Barras", expanded=False):
